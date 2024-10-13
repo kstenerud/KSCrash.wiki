@@ -1,15 +1,28 @@
+This guide provides instructions for migrating from KSCrash 1.x to version 2.0.
+
+## Support and Update Notice
+
+Note that support for Android has been discontinued. Version 1.x will receive critical updates only until September 2025. New features will be exclusive to version 2.x.
+
 ## Modules
 
 KSCrash is now divided into several public API modules:
 
-- **Recording** (`KSCrashRecording`): Handles crash event recording.
+- **Recording** (`KSCrashRecording`): This is a core module for crash reporting that captures all exceptions and errors. It can be used on its own.
+
+  - **Optional modules: DiscSpaceMonitor** and **BootTimeMonitor** can be included for extended functionality. These modules are separated from `KSCrashRecording` because they need to capture total disk space or boot time in the crash report, which involves privacy-concerning APIs that Apple might not favor. All you need to do is import these modules via SPM or CocoaPods, and they will work automatically.
+
 - **Reporting**:
-  - **Filters** (`KSCrashFilters`): Processes crash reports.
-  - **Sinks** (`KSCrashSinks`): Manages report destinations.
-  - **Installations** (`KSCrashInstallations`): Provides setups for different reporting scenarios.
-- Optional modules like `DiscSpaceMonitor`, `BootTimeMonitor`, and `DemangleFilter` can be included for extended functionality.
+
+  - **Filters** (`KSCrashFilters`): Responsible for processing crash reports, including combining, filtering, and transforming crash report data into different formats for analysis and storage.
+    - **Demangling** (`KSCrashDemangleFilter`): Provides demangling for both C++ and Swift symbols.
+  - **Sinks** (`KSCrashSinks`): Responsible for handling the final destination of crash reports, including sending reports to servers, logging them to the console, or using any other custom sink implementation.
+  - **Installations** (`KSCrashInstallations`): Responsible for setting up and configuring the crash reporting system, including setting up necessary crash report filters and sinks. This is basically how you want to use KSCrash if you don't need custom logic, which can only be implemented at the Recording module level.
+
+![Modules](https://github.com/user-attachments/assets/2e40c20e-8fa1-4aac-b3ac-18619ddba832)
 
 ### SPM Imports
+
 - Old:
   ```swift
   import KSCrash_Recording
@@ -21,58 +34,65 @@ KSCrash is now divided into several public API modules:
   import KSCrashInstallations
   ```
 
-### CocoaPods Import
-- Unchanged:
+### CocoaPods Imports
+
+- For Podfiles with non-modular headers, nothing changed:
   ```swift
   import KSCrash
   ```
+- For modular headers (using `use_modular_headers!`) or frameworks:
+  ```swift
+  import KSCrashRecording
+  import KSCrashInstallations
+  ```
 
-## KSCrash
+## KSCrash Class API
 
-1. **Initialization**
-   - Old: `KSCrash.sharedInstance()`
-   - New: `KSCrash.shared`
+### Initialization and Configuration
 
-2. **Configuration**
-   - Create a `KSCrashConfiguration` object instead of setting properties directly on `KSCrash`
-   - Example:
-     ```swift
-     let config = KSCrashConfiguration()
-     config.monitors = .productionSafeMinimal
-     config.deadlockWatchdogInterval = 5.0
-     config.enableQueueNameSearch = true
-     config.enableMemoryIntrospection = true
-     config.doNotIntrospectClasses = ["SensitiveClass"]
-     config.addConsoleLogToReport = true
-     config.printPreviousLogOnStartup = true
-     config.enableSwapCxaThrow = true
-     ```
+- Direct property configurations in `KSCrash` have been deprecated. Instead, use `KSCrashConfiguration` for all configurations.
+- **Initialization**:
+  - Old: `KSCrash.sharedInstance()` or `KSCrash(basePath: "path")`
+  - New: `KSCrash.shared`
 
-3. **Installation**
-   - Old: `kscrash.install()`
-   - New: `try kscrash.install(with: config)`
+Example:
 
-4. **Report Store**
-   - Access the report store via `kscrash.reportStore`
-   - Configure report cleanup policy:
-     ```swift
-     kscrash.reportStore?.reportCleanupPolicy = .onSuccess
-     ```
+```swift
+let config = KSCrashConfiguration()
+config.monitors = .productionSafeMinimal
+config.deadlockWatchdogInterval = 5.0
+config.enableQueueNameSearch = true
+config.enableMemoryIntrospection = true
+config.doNotIntrospectClasses = ["SensitiveClass"]
+config.addConsoleLogToReport = true
+config.printPreviousLogOnStartup = true
+config.enableSwapCxaThrow = true
+```
 
-5. **Sending Reports**
-   - Old: `kscrash.sendAllReports(withCompletion:)`
-   - New: `kscrash.reportStore?.sendAllReports(completion:)` or `try await kscrash.reportStore?.sendAllReports()`
+### Report Store Configuration
 
-6. **Report Management**
-   - Use `kscrash.reportStore` for operations like getting report IDs, deleting reports, etc.
+- `KSCrashReportStoreConfiguration` for report storage settings:
+  - `reportsPath`
+  - `appName`
+  - `maxReportCount`
 
-7. **User Info**
-   - Update type: `[String: Any]?` instead of `[AnyHashable: Any]!`
+### Installation
 
-8. **System Info**
-   - Update type: `[String: Any]` instead of `[AnyHashable: Any]!`
+- **Old API**: `kscrash.install()`
+- **New API**: Use the `installWithConfiguration:error:` method to install `KSCrash` with the new configuration object.
+  ```swift
+  try kscrash.install(with: config)
+  ```
 
-9. **Exception Reporting**
-   - No changes to `reportUserException(_:reason:language:lineOfCode:stackTrace:logAllThreads:terminateProgram:)`
+### Report Store
 
-Remember to import the necessary modules and handle errors appropriately when using throwing functions.
+- Access the report store via `kscrash.reportStore`
+- Configure report cleanup policy:
+  ```swift
+  kscrash.reportStore?.reportCleanupPolicy = .onSuccess
+  ```
+
+### Sending Reports
+
+- **Old API**: `kscrash.sendAllReports(withCompletion:)`
+- **New API**: `kscrash.reportStore?.sendAllReports(completion:)` or `try await kscrash.reportStore?.sendAllReports()`
