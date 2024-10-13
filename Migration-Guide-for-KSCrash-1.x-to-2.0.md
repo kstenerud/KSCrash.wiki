@@ -23,12 +23,17 @@ KSCrash is now divided into several public API modules:
 
 ### SPM Imports
 
-- Old:
+Targets have been modularized with simplified names, removing slash symbols to improve compatibility with various build systems. These changes necessitated an update of the imports in the source code:
+
+- **Old Imports**:
+
   ```swift
   import KSCrash_Recording
   import KSCrash_Recording_Tools
   ```
-- New: Import the appropriate modules based on the specific targets defined in SPM, such as:
+
+- **New Imports**: Import the appropriate modules based on the specific targets defined in SPM, such as:
+
   ```swift
   import KSCrashRecording
   import KSCrashInstallations
@@ -36,11 +41,16 @@ KSCrash is now divided into several public API modules:
 
 ### CocoaPods Imports
 
+CocoaPods subspecs are now aligned 1-to-1 with SPM targets for consistency.
+
 - For Podfiles with non-modular headers, nothing changed:
+
   ```swift
   import KSCrash
   ```
+
 - For modular headers (using `use_modular_headers!`) or frameworks:
+
   ```swift
   import KSCrashRecording
   import KSCrashInstallations
