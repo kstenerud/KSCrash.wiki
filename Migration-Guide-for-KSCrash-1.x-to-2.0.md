@@ -58,14 +58,20 @@ CocoaPods subspecs are now aligned 1-to-1 with SPM targets for consistency.
 
 ## KSCrash Class API
 
+### Overview
+
+`KSCrash` has undergone significant changes to improve its configuration and management. Direct property settings on `KSCrash` have been deprecated in favor of using configuration classes, making initialization and setup more straightforward. Instead of configuring properties directly, use `KSCrashConfiguration` and `CrashReportStoreConfiguration` to manage all related settings.
+
 ### Initialization and Configuration
 
-- Direct property configurations in `KSCrash` have been deprecated. Instead, use `KSCrashConfiguration` for all configurations.
-- **Initialization**:
-  - Old: `KSCrash.sharedInstance()` or `KSCrash(basePath: "path")`
-  - New: `KSCrash.shared`
+KSCrash now operates as a singleton; multiple instances are not supported, as they are unnecessary. The `basePath` property has been renamed to `installPath` in `KSCrashConfiguration`.
 
-Example:
+- **Old API**: `KSCrash.sharedInstance()` or `KSCrash(basePath: "path")`
+- **New API**: `KSCrash.shared`
+
+**Example Configuration**:
+
+Below is an example of configuring `KSCrash` using the new configuration classes:
 
 ```swift
 let config = KSCrashConfiguration()
@@ -77,32 +83,54 @@ config.doNotIntrospectClasses = ["SensitiveClass"]
 config.addConsoleLogToReport = true
 config.printPreviousLogOnStartup = true
 config.enableSwapCxaThrow = true
+
+let storeConfig = CrashReportStoreConfiguration()
+storeConfig.reportsPath = "/path/to/reports"
+storeConfig.appName = "MyApp"
+storeConfig.maxReportCount = 10
+
+// Set the report store configuration to the KSCrash configuration
+config.reportStoreConfiguration = storeConfig
 ```
-
-### Report Store Configuration
-
-- `KSCrashReportStoreConfiguration` for report storage settings:
-  - `reportsPath`
-  - `appName`
-  - `maxReportCount`
 
 ### Installation
 
+To install `KSCrash`, use the updated method:
+
 - **Old API**: `kscrash.install()`
-- **New API**: Use the `installWithConfiguration:error:` method to install `KSCrash` with the new configuration object.
+- **New API**: Use `install(with:config)` method to install `KSCrash` with the new configuration object.
   ```swift
   try kscrash.install(with: config)
   ```
 
-### Report Store
+### Report Store and Sending Reports
 
-- Access the report store via `kscrash.reportStore`
-- Configure report cleanup policy:
-  ```swift
-  kscrash.reportStore?.reportCleanupPolicy = .onSuccess
-  ```
+To manage crash reports, access and configure the report store through `kscrash.reportStore`.
 
-### Sending Reports
+**Accessing the Report Store**:
+
+```swift
+let reportStore = kscrash.reportStore
+```
+
+**Configuring Report Cleanup Policy**:
+
+Define how crash reports should be handled after being processed:
+
+```swift
+reportStore?.reportCleanupPolicy = .onSuccess
+```
+
+**Sending Crash Reports**:
 
 - **Old API**: `kscrash.sendAllReports(withCompletion:)`
-- **New API**: `kscrash.reportStore?.sendAllReports(completion:)` or `try await kscrash.reportStore?.sendAllReports()`
+- **New API**:
+  ```swift
+  reportStore?.sendAllReports(completion: { success, error in
+      // Handle completion
+  })
+  ```
+  Or use the async approach:
+  ```swift
+  try await reportStore?.sendAllReports()
+  ```
