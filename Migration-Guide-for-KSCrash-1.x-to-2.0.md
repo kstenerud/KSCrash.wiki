@@ -64,7 +64,7 @@ CocoaPods subspecs are now aligned 1-to-1 with SPM targets for consistency.
 
 ### Initialization and Configuration
 
-KSCrash now operates as a singleton; multiple instances are not supported, as they are unnecessary. The `basePath` property has been renamed to `installPath` in `KSCrashConfiguration`.
+KSCrash now operates as a singleton; multiple instances are not supported, as they are unnecessary. The `basePath` property has been renamed to `installPath` and moved to `KSCrashConfiguration`.
 
 - **Old API**: `KSCrash.sharedInstance()` or `KSCrash(basePath: "path")`
 - **New API**: `KSCrash.shared`
