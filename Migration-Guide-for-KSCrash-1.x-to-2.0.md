@@ -59,8 +59,19 @@ CocoaPods subspecs are now aligned 1-to-1 with SPM targets for consistency.
 
 KSCrash now operates as a singleton; multiple instances are not supported, as they are unnecessary. The `basePath` property has been renamed to `installPath` and moved to `KSCrashConfiguration`.
 
-- **Old API**: `KSCrash.sharedInstance()` or `KSCrash(basePath: "path")`
-- **New API**: `KSCrash.shared`
+- **Old API**:
+  ```swift
+  let ksCrash = KSCrash.sharedInstance()
+  ```
+  or
+  ```swift
+  let ksCrash = KSCrash(basePath: "path")
+  ```
+
+- **New API**:
+  ```swift
+  let ksCrash = KSCrash.shared
+  ```
 
 **Example Configuration**:
 
@@ -90,10 +101,13 @@ config.reportStoreConfiguration = storeConfig
 
 To install `KSCrash`, use the updated method:
 
-- **Old API**: `kscrash.install()`
+- **Old API**:
+  ```swift
+  KSCrash.sharedInstance().install()
+  ```
 - **New API**: Use `install(with:config)` method to install `KSCrash` with the new configuration object.
   ```swift
-  try kscrash.install(with: config)
+  try KSCrash.shared.install(with: config)
   ```
 
 ### Report Store and Sending Reports
@@ -103,7 +117,7 @@ To manage crash reports, access and configure the report store through `kscrash.
 **Accessing the Report Store**:
 
 ```swift
-let reportStore = kscrash.reportStore
+let reportStore = KSCrash.shared.reportStore
 ```
 
 **Configuring Report Cleanup Policy**:
