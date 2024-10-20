@@ -43,17 +43,10 @@ Targets have been modularized with simplified names, removing slash symbols to i
 
 CocoaPods subspecs are now aligned 1-to-1 with SPM targets for consistency.
 
-- For Podfiles with non-modular headers, nothing changed:
+- Nothing has changed for importing KSCrash. Whether you're using non-modular headers, modular headers (`use_modular_headers!`), or frameworks, simply:
 
   ```swift
   import KSCrash
-  ```
-
-- For modular headers (using `use_modular_headers!`) or frameworks:
-
-  ```swift
-  import KSCrashRecording
-  import KSCrashInstallations
   ```
 
 ## KSCrash Class API
