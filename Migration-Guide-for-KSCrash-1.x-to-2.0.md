@@ -155,22 +155,32 @@ Previously, the crash report sending process used a callback that included a `co
 
 ### Report Representation Changes
 
-- **Old API**: Previously, reports were represented as dictionaries in the `KSCrash` class.
-  ```swift
-  open func report(withID reportID: NSNumber!) -> [AnyHashable : Any]!
-  ```
+**Old Usage**: Previously, reports were represented as dictionaries in the `KSCrash` class.
 
-- **New API**: Now, reports use more explicit typing, usually `CrashReportDictionary`.
-  ```swift
-  open func report(for reportID: Int64) -> CrashReportDictionary?
-  ```
+```swift
+if let report = KSCrash.sharedInstance().report(withID: 12345) {
+    // Access report data from dictionary
+    if let reportData = report[KSCrashField_System] {
+        print("Crash report data: \(reportData)")
+    }
+}
+```
 
-The new approach uses different `CrashReport` types, which provide more structured access to crash data:
+**New Usage**: Now, reports are represented using more explicit types, specifically `CrashReportDictionary` in the `CrashReportStore` class.
+
+```swift
+if let report = reportStore?.report(for: 12345) {
+    // Access the dictionary value of the report
+    if let reportData = report.value[CrashField.system.rawValue] {
+        print("Crash report data: \(reportData)")
+    }
+}
+```
+
+This new approach provides structured access to crash data with different `CrashReport` types, making it easier to work with crash reports and reducing the risk of runtime errors:
 
 - **CrashReportDictionary**: Represents a structured dictionary version of the crash report.
 - **CrashReportString**: Represents a serialized string version of the crash report.
 - **CrashReportData**: Represents a serialized data version of the crash report.
 
 To access the value of a specific crash report, you can use the `value` property of a concrete type like `CrashReportDictionary`, or use the `untypedValue` property if accessing through the `CrashReport` protocol.
-
-This change improves type safety and makes working with crash reports easier.
