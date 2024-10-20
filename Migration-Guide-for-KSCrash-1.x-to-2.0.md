@@ -116,14 +116,25 @@ reportStore?.reportCleanupPolicy = .onSuccess
 
 **Sending Crash Reports**:
 
-- **Old API**: `kscrash.sendAllReports(withCompletion:)`
+Previously, the crash report sending process used a callback that included a `completed` flag, which could be false without an error. This ambiguity could occur due to non-erroneous conditions such as user cancellation, making it unclear whether the operation had truly failed. The updated API simplifies this by either providing reports or returning an error, leading to clearer code flow and allowing for new, modern syntax.
+
+**Sending Crash Reports**:
+
+- **Old API**:
+  ```swift
+  KSCrash.sharedInstance().sendAllReports { reports, isCompleted, error in
+      // Handle completion
+  }
+  ```
 - **New API**:
   ```swift
   reportStore?.sendAllReports(completion: { success, error in
       // Handle completion
   })
   ```
+
   Or use the async approach:
+
   ```swift
   try await reportStore?.sendAllReports()
   ```
