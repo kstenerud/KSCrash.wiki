@@ -138,3 +138,25 @@ Previously, the crash report sending process used a callback that included a `co
   ```swift
   try await reportStore?.sendAllReports()
   ```
+
+### Report Representation Changes
+
+- **Old API**: Previously, reports were represented as dictionaries in the `KSCrash` class.
+  ```swift
+  open func report(withID reportID: NSNumber!) -> [AnyHashable : Any]!
+  ```
+
+- **New API**: Now, reports use more explicit typing, usually `CrashReportDictionary`.
+  ```swift
+  open func report(for reportID: Int64) -> CrashReportDictionary?
+  ```
+
+The new approach uses different `CrashReport` types, which provide more structured access to crash data:
+
+- **CrashReportDictionary**: Represents a structured dictionary version of the crash report.
+- **CrashReportString**: Represents a serialized string version of the crash report.
+- **CrashReportData**: Represents a serialized data version of the crash report.
+
+To access the value of a specific crash report, you can use the `value` property of a concrete type like `CrashReportDictionary`, or use the `untypedValue` property if accessing through the `CrashReport` protocol.
+
+This change improves type safety and makes working with crash reports easier.
