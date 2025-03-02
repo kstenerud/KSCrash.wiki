@@ -1,3 +1,5 @@
+# Migration Guide for KSCrash 1.x to 2.0
+
 This guide provides instructions for migrating from KSCrash 1.x to version 2.0.
 
 ## Support and Update Notice
@@ -184,3 +186,189 @@ This new approach provides structured access to crash data with different `Crash
 - **CrashReportData**: Represents a serialized data version of the crash report.
 
 To access the value of a specific crash report, you can use the `value` property of a concrete type like `CrashReportDictionary`, or use the `untypedValue` property if accessing through the `CrashReport` protocol.
+
+## User Reporting and Exception Handling
+
+### User-Reported Exceptions
+
+The API for reporting user exceptions has been updated for clarity and consistency:
+
+- **Old API**:
+  ```swift
+  KSCrash.sharedInstance().reportUserException(
+      "ExceptionName",
+      reason: "Something went wrong",
+      language: "swift",
+      lineOfCode: "let x = y / 0",
+      stackTrace: stackTrace,
+      logAllThreads: true,
+      terminateProgram: false
+  )
+  ```
+
+- **New API**:
+  ```swift
+  KSCrash.shared.reportUserException(
+      "ExceptionName",
+      reason: "Something went wrong",
+      language: "swift",
+      lineOfCode: "let x = y / 0",
+      stackTrace: stackTrace,
+      logAllThreads: true,
+      terminateProgram: false
+  )
+  ```
+
+### NSException Reporting
+
+A new API for reporting NSExceptions has been added:
+
+```swift
+KSCrash.shared.reportNSException(exception, logAllThreads: true)
+```
+
+This method allows for more detailed reporting of NSExceptions, particularly useful when integrating with existing exception handling systems.
+
+## Error Handling and Diagnostics
+
+### Error Domain and Codes
+
+KSCrash 2.0 introduces a formal error domain and structured error codes:
+
+```swift
+let error = NSError(domain: KSCrashErrorDomain, code: KSCrashInstallErrorCode.alreadyInstalled.rawValue, userInfo: nil)
+```
+
+Common error codes include:
+- `KSCrashInstallErrorNone`: No error occurred
+- `KSCrashInstallErrorAlreadyInstalled`: KSCrash is already installed
+- `KSCrashInstallErrorInvalidParameter`: Invalid parameters were provided
+- `KSCrashInstallErrorPathTooLong`: Path exceeds maximum allowed length
+- `KSCrashInstallErrorCouldNotCreatePath`: Failed to create necessary directories
+- `KSCrashInstallErrorCouldNotInitializeStore`: Failed to initialize report store
+
+### Improved Diagnostics
+
+KSCrash 2.0 includes enhanced diagnostic capabilities:
+
+- **Automated Analysis**: The new `KSCrashReportFilterDoctor` can automatically analyze crash reports to identify common issues and suggest potential solutions.
+
+- **Demangling Support**: The `KSCrashReportFilterDemangle` provides comprehensive demangling for both C++ and Swift symbols, making crash reports more readable.
+
+```swift
+// Adding a demangling filter to your pipeline
+let demanglingFilter = KSCrashReportFilterDemangle()
+let pipeline = KSCrashReportFilterPipeline(filters: [demanglingFilter, /* other filters */])
+```
+
+## Installation System Updates
+
+### Using Installations
+
+The installations system has been redesigned to be more consistent and configurable:
+
+- **Old API**:
+  ```swift
+  let installation = KSCrashInstallationStandard.sharedInstance()
+  installation.url = URL(string: "https://your-server.com/crash_report")
+  installation.install()
+  installation.sendAllReportsWithCompletion { reports, completed, error in
+      // Handle completion
+  }
+  ```
+
+- **New API**:
+  ```swift
+  let installation = KSCrashInstallationStandard.shared
+  installation.url = URL(string: "https://your-server.com/crash_report")
+
+  // Create a configuration
+  let config = KSCrashConfiguration()
+  // Configure as needed...
+
+  // Install KSCrash with this configuration
+  try installation.install(with: config)
+
+  // Send reports
+  installation.sendAllReports { reports, error in
+      // Handle completion
+  }
+  ```
+
+### Email Installation
+
+Email installation has been improved with better configuration options:
+
+```swift
+let emailInstallation = KSCrashInstallationEmail.shared
+emailInstallation.recipients = ["support@example.com"]
+emailInstallation.subject = "Crash Report"
+emailInstallation.message = "Please find the crash report attached."
+emailInstallation.filenameFmt = "crash-report-%d.txt"
+emailInstallation.reportStyle = .json
+
+// Install and configure
+try emailInstallation.install(with: config)
+```
+
+## Advanced Features
+
+### Memory Monitoring
+
+KSCrash 2.0 introduces comprehensive memory monitoring capabilities:
+
+```swift
+// Get current memory information
+let appMemory = KSCrash.shared.currentAppMemory
+print("Memory footprint: \(appMemory.footprint)")
+print("Memory remaining: \(appMemory.remaining)")
+print("Memory limit: \(appMemory.limit)")
+print("Memory pressure: \(appMemory.pressure)")
+```
+
+### App State Tracking
+
+The new app state tracking provides detailed information about application lifecycle states:
+
+```swift
+// Track app state changes
+let stateTracker = KSCrashAppStateTracker.shared
+stateTracker.addObserver(with: { state in
+    print("App transitioned to state: \(state)")
+})
+```
+
+## C API Changes
+
+For users working with the C API, several changes have been made:
+
+- **Configuration Structure**: The `KSCrashCConfiguration` structure replaces direct function calls for configuration.
+
+- **Installation**:
+  ```c
+  // Old API
+  kscrash_install("AppName", "/path/to/install");
+
+  // New API
+  KSCrashCConfiguration config = KSCrashCConfiguration_Default();
+  config.monitors = KSCrashMonitorTypeProductionSafeMinimal;
+  // Configure other properties...
+
+  kscrash_install("AppName", "/path/to/install", &config);
+  ```
+
+- **Report Store Configuration**:
+  ```c
+  KSCrashReportStoreCConfiguration storeConfig = KSCrashReportStoreCConfiguration_Default();
+  storeConfig.appName = "AppName";
+  storeConfig.reportsPath = "/path/to/reports";
+  storeConfig.maxReportCount = 10;
+
+  config.reportStoreConfiguration = storeConfig;
+  ```
+
+## Conclusion
+
+KSCrash 2.0 represents a significant evolution in the library's architecture and API design. The migration to the new version involves adapting to a more structured configuration approach, updated report handling, and utilizing the new modular system. These changes provide greater flexibility, improved error handling, and enhanced diagnostics capabilities.
+
+By following this migration guide, you should be able to successfully transition your existing KSCrash 1.x implementation to version 2.0, taking advantage of all the improvements and new features available in this major update.
