@@ -10,7 +10,7 @@ Note that support for Android has been discontinued. Version 1.x will receive cr
 2. **Configuration-based Setup**: Replaced direct property manipulation with dedicated configuration objects
 3. **Swift-First API Design**: Improved naming conventions and type safety throughout the API
 4. **Report Store Extraction**: Report management functionality moved to a dedicated `KSCrashReportStore` class
-5. **Type-Safe Reports**: Reports are now represented by specific types rather than raw dictionaries
+5. **Type-Safe Reports**: Reports now use distinct types, making it easier to differentiate between `Data`, `String`, and `Dictionary`
 6. **Installation API Changes**: Updated installation process with clearer error handling
 7. **Optional Filters Separation**: Core filters like Doctor and Demangle have been moved to separate modules
 
@@ -209,7 +209,7 @@ do {
 
 ## Type-Safe Reports
 
-Reports are now represented using specific types instead of raw dictionaries:
+Reports now use distinct types, making it easier to differentiate between `Data`, `String`, and `Dictionary`:
 
 **Old:**
 ```swift
