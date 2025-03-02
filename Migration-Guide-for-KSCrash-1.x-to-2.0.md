@@ -1,372 +1,356 @@
 This guide provides instructions for migrating from KSCrash 1.x to version 2.0.
 
-## Support and Update Notice
+## ⚠️ Support and Update Notice
 
 Note that support for Android has been discontinued. Version 1.x will receive critical updates only until September 2025. New features will be exclusive to version 2.x.
 
-## Modules
+## Major Changes Overview
 
-KSCrash is now divided into several public API modules:
+1. **Modular Architecture**: KSCrash is now divided into distinct modules for better organization and flexibility
+2. **Configuration-based Setup**: Replaced direct property manipulation with dedicated configuration objects
+3. **Swift-First API Design**: Improved naming conventions and type safety throughout the API
+4. **Report Store Extraction**: Report management functionality moved to a dedicated `KSCrashReportStore` class
+5. **Type-Safe Reports**: Reports are now represented by specific types rather than raw dictionaries
+6. **Installation API Changes**: Updated installation process with clearer error handling
+7. **Optional Filters Separation**: Core filters like Doctor and Demangle have been moved to separate modules
 
-- **Recording** (`KSCrashRecording`): This is a core module for crash reporting that captures all exceptions and errors. It can be used on its own.
+## Modular Architecture
 
-  - **Optional modules: DiscSpaceMonitor** and **BootTimeMonitor** can be included for extended functionality. These modules are separated from `KSCrashRecording` because they need to capture total disk space or boot time in the crash report, which involves privacy-concerning APIs that Apple might not favor. All you need to do is import these modules via SPM or CocoaPods, and they will work automatically.
+KSCrash has been reorganized into a modular structure for better separation of concerns:
+
+### Core Modules
+
+- **Recording** (`KSCrashRecording`): The core module that captures exceptions and errors. It provides the fundamental crash detection functionality.
 
 - **Reporting**:
+  - **Filters** (`KSCrashFilters`): Processes crash reports through filtering, combining, and transformation.
+  - **Sinks** (`KSCrashSinks`): Handles the final destination of crash reports.
+  - **Installations** (`KSCrashInstallations`): Provides pre-configured setups for the crash reporting system.
 
-  - **Filters** (`KSCrashFilters`): Responsible for processing crash reports, including combining, filtering, and transforming crash report data into different formats for analysis and storage.
-    - **Demangling** (`KSCrashDemangleFilter`): Provides demangling for both C++ and Swift symbols.
-  - **Sinks** (`KSCrashSinks`): Responsible for handling the final destination of crash reports, including sending reports to servers, logging them to the console, or using any other custom sink implementation.
-  - **Installations** (`KSCrashInstallations`): Responsible for setting up and configuring the crash reporting system, including setting up necessary crash report filters and sinks. This is basically how you want to use KSCrash if you don't need custom logic, which can only be implemented at the Recording module level.
+### Optional Modules
+
+- **DiscSpaceMonitor** and **BootTimeMonitor**: Provide additional monitoring capabilities.
+- **DemangleFilter** (`KSCrashDemangleFilter`): Provides demangling for C++ and Swift symbols, now as a separate module.
 
 ![Modules](https://github.com/user-attachments/assets/2e40c20e-8fa1-4aac-b3ac-18619ddba832)
 
-### SPM Imports
+### Import Changes
 
-Targets have been modularized with simplified names, removing slash symbols to improve compatibility with various build systems. These changes necessitated an update of the imports in the source code:
+#### SPM Imports
 
-- **Old Imports**:
+Target names have been simplified for better compatibility:
 
-  ```swift
-  import KSCrash_Recording
-  import KSCrash_Recording_Tools
-  ```
+**Old:**
+```swift
+import KSCrash_Recording
+import KSCrash_Recording_Tools
+```
 
-- **New Imports**: Import the appropriate modules based on the specific targets defined in SPM, such as:
+**New:**
+```swift
+import KSCrashRecording
+import KSCrashFilters
+import KSCrashSinks
+import KSCrashInstallations
+import KSCrashDemangleFilter  // Only if needed
+```
 
-  ```swift
-  import KSCrashRecording
-  import KSCrashInstallations
-  ```
+#### CocoaPods Imports
 
-### CocoaPods Imports
-
-CocoaPods subspecs are now aligned 1-to-1 with SPM targets for consistency.
-
-- Nothing has changed for importing KSCrash. Whether you're using non-modular headers, modular headers (`use_modular_headers!`), or frameworks, simply:
-
-  ```swift
-  import KSCrash
-  ```
-
-## KSCrash Class API
-
-### Overview
-
-`KSCrash` has undergone significant changes to improve its configuration and management. Direct property settings on `KSCrash` have been deprecated in favor of using configuration classes, making initialization and setup more straightforward. Instead of configuring properties directly, use `KSCrashConfiguration` and `CrashReportStoreConfiguration` to manage all related settings.
-
-### Initialization and Configuration
-
-KSCrash now operates as a singleton; multiple instances are not supported, as they are unnecessary. The `basePath` property has been renamed to `installPath` and moved to `KSCrashConfiguration`.
-
-- **Old API**:
-  ```swift
-  let ksCrash = KSCrash.sharedInstance()
-  ```
-  or
-  ```swift
-  let ksCrash = KSCrash(basePath: "path")
-  ```
-
-- **New API**:
-  ```swift
-  let ksCrash = KSCrash.shared
-  ```
-
-**Example Configuration**:
-
-Below is an example of configuring `KSCrash` using the new configuration classes:
+CocoaPods subspecs are now aligned with SPM targets. For most applications, your imports remain the same:
 
 ```swift
+import KSCrash
+```
+
+## Configuration and Installation
+
+### Singleton Access
+
+KSCrash now operates exclusively as a singleton:
+
+**Old:**
+```swift
+let ksCrash = KSCrash.sharedInstance()
+// or
+let ksCrash = KSCrash(basePath: "path")
+```
+
+**New:**
+```swift
+let ksCrash = KSCrash.shared
+```
+
+### Configuration
+
+Configuration now uses dedicated objects instead of direct property manipulation:
+
+**Old:**
+```swift
+if let handler = KSCrash.sharedInstance() {
+    handler.monitoring = KSCrashMonitorType(
+        KSCrashMonitorTypeMachException.rawValue |
+        KSCrashMonitorTypeSignal.rawValue |
+        KSCrashMonitorTypeCPPException.rawValue
+    )
+    handler.deadlockWatchdogInterval = 5.0
+    handler.introspectMemory = true
+    handler.maxReportCount = 10
+}
+```
+
+**New:**
+```swift
 let config = KSCrashConfiguration()
-config.monitors = .productionSafeMinimal
+config.monitors = .productionSafe
 config.deadlockWatchdogInterval = 5.0
-config.enableQueueNameSearch = true
 config.enableMemoryIntrospection = true
-config.doNotIntrospectClasses = ["SensitiveClass"]
-config.addConsoleLogToReport = true
-config.printPreviousLogOnStartup = true
-config.enableSwapCxaThrow = true
 
 let storeConfig = CrashReportStoreConfiguration()
-storeConfig.reportsPath = "/path/to/reports"
-storeConfig.appName = "MyApp"
 storeConfig.maxReportCount = 10
-
-// Set the report store configuration to the KSCrash configuration
 config.reportStoreConfiguration = storeConfig
 ```
 
 ### Installation
 
-To install `KSCrash`, use the updated method:
+The installation process now returns an error instead of a boolean:
 
-- **Old API**:
-  ```swift
-  KSCrash.sharedInstance().install()
-  ```
-- **New API**: Use `install(with:config)` method to install `KSCrash` with the new configuration object.
-  ```swift
-  try KSCrash.shared.install(with: config)
-  ```
+**Old:**
+```swift
+let success = KSCrash.sharedInstance().install()
+```
 
-### Report Store and Sending Reports
+**New:**
+```swift
+do {
+    try KSCrash.shared.install(with: config)
+} catch {
+    print("Failed to install KSCrash: \(error)")
+}
+```
 
-To manage crash reports, access and configure the report store through `kscrash.reportStore`.
+## Report Store and Management
 
-**Accessing the Report Store**:
+### Accessing the Report Store
+
+Report management has been moved to a dedicated `KSCrashReportStore` class:
 
 ```swift
 let reportStore = KSCrash.shared.reportStore
 ```
 
-**Configuring Report Cleanup Policy**:
+### Managing Reports
 
-Define how crash reports should be handled after being processed:
-
+**Old:**
 ```swift
-reportStore?.reportCleanupPolicy = .onSuccess
+guard let reportIDs = KSCrash.sharedInstance().reportIDs() as? [NSNumber] else { /* handle */ }
+let report = KSCrash.sharedInstance().report(withID: reportIDs[0])
+KSCrash.sharedInstance().deleteReport(withID: reportIDs[0])
 ```
 
-**Sending Crash Reports**:
+**New:**
+```swift
+guard let reportStore = KSCrash.shared.reportStore else { /* handle */ }
+let reportIDs = reportStore.reportIDs
+let report = reportStore.report(for: reportIDs[0].int64Value)
+reportStore.deleteReport(with: reportIDs[0].int64Value)
+```
 
-Previously, the crash report sending process used a callback that included a `completed` flag, which could be false without an error. This ambiguity could occur due to non-erroneous conditions such as user cancellation, making it unclear whether the operation had truly failed. The updated API simplifies this by either providing reports or returning an error, leading to clearer code flow and allowing for new, modern syntax.
+### Report Cleanup Policy
 
-**Sending Crash Reports**:
-
-- **Old API**:
-  ```swift
-  KSCrash.sharedInstance().sendAllReports { reports, isCompleted, error in
-      // Handle completion
-  }
-  ```
-- **New API**:
-  ```swift
-  reportStore?.sendAllReports(completion: { success, error in
-      // Handle completion
-  })
-  ```
-
-  Or use the async approach:
-
-  ```swift
-  try await reportStore?.sendAllReports()
-  ```
-
-### Report Representation Changes
-
-**Old Usage**: Previously, reports were represented as dictionaries in the `KSCrash` class.
+Configure how reports should be handled after processing:
 
 ```swift
-if let report = KSCrash.sharedInstance().report(withID: 12345) {
-    // Access report data from dictionary
-    if let reportData = report[KSCrashField_System] {
-        print("Crash report data: \(reportData)")
+reportStore.reportCleanupPolicy = .onSuccess
+```
+
+Options include:
+- `.never`: Never delete reports automatically
+- `.onSuccess`: Delete reports after successful transmission
+- `.always`: Always delete reports after attempted transmission
+
+### Sending Reports
+
+The report sending API has been simplified:
+
+**Old:**
+```swift
+KSCrash.sharedInstance().sendAllReports { reports, completed, error in
+    if let error = error {
+        print("Error: \(error)")
+    } else if !completed {
+        print("Sending was not completed")
+    } else {
+        print("Reports sent successfully")
     }
 }
 ```
 
-**New Usage**: Now, reports are represented using more explicit types, specifically `CrashReportDictionary` in the `CrashReportStore` class.
-
+**New:**
 ```swift
-if let report = reportStore?.report(for: 12345) {
-    // Access the dictionary value of the report
-    if let reportData = report.value[CrashField.system.rawValue] {
-        print("Crash report data: \(reportData)")
+reportStore.sendAllReports { reports, error in
+    if let error = error {
+        print("Error: \(error)")
+    } else {
+        print("Reports sent successfully")
     }
 }
 ```
 
-This new approach provides structured access to crash data with different `CrashReport` types, making it easier to work with crash reports and reducing the risk of runtime errors:
+**New (Async/Await):**
+```swift
+do {
+    let reports = try await reportStore.sendAllReports()
+    print("Reports sent successfully")
+} catch {
+    print("Error: \(error)")
+}
+```
 
-- **CrashReportDictionary**: Represents a structured dictionary version of the crash report.
-- **CrashReportString**: Represents a serialized string version of the crash report.
-- **CrashReportData**: Represents a serialized data version of the crash report.
+## Type-Safe Reports
 
-To access the value of a specific crash report, you can use the `value` property of a concrete type like `CrashReportDictionary`, or use the `untypedValue` property if accessing through the `CrashReport` protocol.
+Reports are now represented using specific types instead of raw dictionaries:
 
-## User Reporting and Exception Handling
+**Old:**
+```swift
+if let report = KSCrash.sharedInstance().report(withID: reportID),
+   let systemInfo = report[KSCrashField_System] {
+    print("System: \(systemInfo)")
+}
+```
 
-### User-Reported Exceptions
+**New:**
+```swift
+if let report = reportStore.report(for: reportID),
+   let systemInfo = report.value[CrashField.system.rawValue] {
+    print("System: \(systemInfo)")
+}
+```
 
-The API for reporting user exceptions has been updated for clarity and consistency:
+The new API introduces strongly-typed report representations:
+- `CrashReportDictionary`: Access structured crash data (`[String: Any]`)
+- `CrashReportString`: Get formatted report as plain text (`String`)
+- `CrashReportData`: Retrieve serialized crash data via (`Data`)
 
-- **Old API**:
-  ```swift
-  KSCrash.sharedInstance().reportUserException(
-      "ExceptionName",
-      reason: "Something went wrong",
-      language: "swift",
-      lineOfCode: "let x = y / 0",
-      stackTrace: stackTrace,
-      logAllThreads: true,
-      terminateProgram: false
-  )
-  ```
+Each type implements the `CrashReport` protocol with an appropriate typed `.value` property, eliminating the need for casting while providing direct access to the underlying report data in your preferred format.
 
-- **New API**:
-  ```swift
-  KSCrash.shared.reportUserException(
-      "ExceptionName",
-      reason: "Something went wrong",
-      language: "swift",
-      lineOfCode: "let x = y / 0",
-      stackTrace: stackTrace,
-      logAllThreads: true,
-      terminateProgram: false
-  )
-  ```
+All implement the `CrashReport` protocol for flexibility.
 
-### NSException Reporting
+## Filter Changes
 
-A new API for reporting NSExceptions has been added:
+### Key Filter Changes
+
+**KSCrash 1.x** used a flag-based property on the main KSCrash instance to control symbol demangling:
 
 ```swift
+KSCrash.sharedInstance().demangleLanguages = KSCrashDemangleLanguageAll
+```
+
+In **KSCrash 2.0**, two important filters have moved from the core to separate modules:
+
+1. **KSCrashReportFilterDoctor**: Previously included in the core, now part of the `KSCrashFilters` module. This filter adds automated diagnostics to crash reports.
+2. **KSCrashReportFilterDemangle**: Previously included in the core, now in its own dedicated module `KSCrashDemangleFilter`. This filter handles symbol demangling for both C++ and Swift.
+
+### Migration to KSCrash 2.0
+
+#### Using `CrashInstallation` (Recommended)
+
+Starting with KSCrash 2.0, `CrashInstallation` automatically includes demangling and diagnostic filtering, making integration simpler:
+
+```swift
+// Both filters are enabled by default
+installation.isDemangleEnabled = true  // Enable symbol demangling
+installation.isDoctorEnabled = true    // Enable automated diagnostics
+```
+
+By using an installation class such as `CrashInstallationStandard`, `CrashInstallationEmail`, or `CrashInstallationConsole`, these filters are applied automatically. No manual setup is required, streamlining the process.
+
+#### Using `KSCrash` Directly
+
+For advanced users who need more control, filters must be manually configured when working directly with `KSCrash`:
+
+```swift
+import KSCrashDemangleFilter
+import KSCrashFilters
+
+// Configure the filter pipeline
+let pipeline = CrashReportFilterPipeline(filters: [
+    CrashReportFilterDemangle(),  // Handles symbol demangling
+    CrashReportFilterDoctor(),    // Adds automated diagnostics
+])
+
+// Apply the configured pipeline to the report store
+reportStore.sink = pipeline
+```
+
+This method provides flexibility while preserving the core functionality that was previously built into KSCrash 1.x.
+
+## Exception Handling
+
+The deprecated `currentSnapshotUserReportedExceptionHandler` has been replaced:
+
+**Old:**
+```swift
+let handler = KSCrash.sharedInstance().currentSnapshotUserReportedExceptionHandler
+```
+
+**New:**
+```swift
+let exception: NSException = //...
 KSCrash.shared.reportNSException(exception, logAllThreads: true)
 ```
 
-This method allows for more detailed reporting of NSExceptions, particularly useful when integrating with existing exception handling systems.
+## Removed Installations
 
-## Error Handling and Diagnostics
+The following installation types have been removed in 2.0:
+- KSCrashInstallationQuincy
+- KSCrashInstallationHockey
+- KSCrashInstallationVictory
 
-### Error Domain and Codes
+Use `CrashInstallationStandard` or a custom implementation instead.
 
-KSCrash 2.0 introduces a formal error domain and structured error codes:
-
-```swift
-let error = NSError(domain: KSCrashErrorDomain, code: KSCrashInstallErrorCode.alreadyInstalled.rawValue, userInfo: nil)
-```
-
-Common error codes include:
-- `KSCrashInstallErrorNone`: No error occurred
-- `KSCrashInstallErrorAlreadyInstalled`: KSCrash is already installed
-- `KSCrashInstallErrorInvalidParameter`: Invalid parameters were provided
-- `KSCrashInstallErrorPathTooLong`: Path exceeds maximum allowed length
-- `KSCrashInstallErrorCouldNotCreatePath`: Failed to create necessary directories
-- `KSCrashInstallErrorCouldNotInitializeStore`: Failed to initialize report store
-
-### Improved Diagnostics
-
-KSCrash 2.0 includes enhanced diagnostic capabilities:
-
-- **Automated Analysis**: The new `KSCrashReportFilterDoctor` can automatically analyze crash reports to identify common issues and suggest potential solutions.
-
-- **Demangling Support**: The `KSCrashReportFilterDemangle` provides comprehensive demangling for both C++ and Swift symbols, making crash reports more readable.
-
-```swift
-// Adding a demangling filter to your pipeline
-let demanglingFilter = KSCrashReportFilterDemangle()
-let pipeline = KSCrashReportFilterPipeline(filters: [demanglingFilter, /* other filters */])
-```
-
-## Installation System Updates
-
-### Using Installations
-
-The installations system has been redesigned to be more consistent and configurable:
-
-- **Old API**:
-  ```swift
-  let installation = KSCrashInstallationStandard.sharedInstance()
-  installation.url = URL(string: "https://your-server.com/crash_report")
-  installation.install()
-  installation.sendAllReportsWithCompletion { reports, completed, error in
-      // Handle completion
-  }
-  ```
-
-- **New API**:
-  ```swift
-  let installation = KSCrashInstallationStandard.shared
-  installation.url = URL(string: "https://your-server.com/crash_report")
-
-  // Create a configuration
-  let config = KSCrashConfiguration()
-  // Configure as needed...
-
-  // Install KSCrash with this configuration
-  try installation.install(with: config)
-
-  // Send reports
-  installation.sendAllReports { reports, error in
-      // Handle completion
-  }
-  ```
-
-### Email Installation
-
-Email installation has been improved with better configuration options:
-
-```swift
-let emailInstallation = KSCrashInstallationEmail.shared
-emailInstallation.recipients = ["support@example.com"]
-emailInstallation.subject = "Crash Report"
-emailInstallation.message = "Please find the crash report attached."
-emailInstallation.filenameFmt = "crash-report-%d.txt"
-emailInstallation.reportStyle = .json
-
-// Install and configure
-try emailInstallation.install(with: config)
-```
-
-## Advanced Features
+## New Features
 
 ### Memory Monitoring
 
-KSCrash 2.0 introduces comprehensive memory monitoring capabilities:
+KSCrash 2.0 introduces advanced memory monitoring capabilities:
 
 ```swift
-// Get current memory information
-let appMemory = KSCrash.shared.currentAppMemory
-print("Memory footprint: \(appMemory.footprint)")
-print("Memory remaining: \(appMemory.remaining)")
-print("Memory limit: \(appMemory.limit)")
-print("Memory pressure: \(appMemory.pressure)")
+// In your configuration
+config.enableMemoryTermination = true
+```
+
+The new `KSCrashAppMemory` class provides detailed memory tracking:
+- Memory footprint
+- Available memory
+- Memory pressure detection
+- Memory level states (normal, warning, critical, etc.)
+
+### SIGTERM Monitoring
+
+Optional detection of SIGTERM signals:
+
+```swift
+config.enableSigTermMonitoring = true
 ```
 
 ### App State Tracking
 
-The new app state tracking provides detailed information about application lifecycle states:
+The new `KSCrashAppStateTracker` provides detailed application state transition tracking:
 
 ```swift
-// Track app state changes
-let stateTracker = KSCrashAppStateTracker.shared
-stateTracker.addObserver(with: { state in
-    print("App transitioned to state: \(state)")
-})
+let stateTracker = AppStateTracker.shared
+stateTracker.addObserver(self)
 ```
 
-## C API Changes
-
-For users working with the C API, several changes have been made:
-
-- **Configuration Structure**: The `KSCrashCConfiguration` structure replaces direct function calls for configuration.
-
-- **Installation**:
-  ```c
-  // Old API
-  kscrash_install("AppName", "/path/to/install");
-
-  // New API
-  KSCrashCConfiguration config = KSCrashCConfiguration_Default();
-  config.monitors = KSCrashMonitorTypeProductionSafeMinimal;
-  // Configure other properties...
-
-  kscrash_install("AppName", "/path/to/install", &config);
-  ```
-
-- **Report Store Configuration**:
-  ```c
-  KSCrashReportStoreCConfiguration storeConfig = KSCrashReportStoreCConfiguration_Default();
-  storeConfig.appName = "AppName";
-  storeConfig.reportsPath = "/path/to/reports";
-  storeConfig.maxReportCount = 10;
-
-  config.reportStoreConfiguration = storeConfig;
-  ```
+```swift
+func appStateTracker(_ tracker: AppStateTracker, didTransitionTo state: AppTransitionState) {
+    // Handle state
+}
+```
 
 ## Conclusion
 
-KSCrash 2.0 represents a significant evolution in the library's architecture and API design. The migration to the new version involves adapting to a more structured configuration approach, updated report handling, and utilizing the new modular system. These changes provide greater flexibility, improved error handling, and enhanced diagnostics capabilities.
+KSCrash 2.0 represents a significant improvement in structure, type safety, and API design. The new modular architecture provides better separation of concerns, allowing you to include only the functionality you need. While the migration requires code changes, the new architecture provides a more maintainable and robust foundation for crash reporting in your applications.
 
-By following this migration guide, you should be able to successfully transition your existing KSCrash 1.x implementation to version 2.0, taking advantage of all the improvements and new features available in this major update.
+For detailed API documentation, refer to the header files or the official KSCrash repository.
