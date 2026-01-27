@@ -17,6 +17,7 @@
 | [#751](https://github.com/kstenerud/KSCrash/pull/751) | Fix undefined behavior issues detected by UBSan | Bug Fix |
 | [#755](https://github.com/kstenerud/KSCrash/pull/755) | Fix flaky testOtherThreadSymbolicate test | Bug Fix |
 | [#763](https://github.com/kstenerud/KSCrash/pull/763) | Fix unsigned integer underflow in imageContainingAddress | Bug Fix |
+| [8c7849c](https://github.com/kstenerud/KSCrash/commit/8c7849c) | Fix integration test expectations for Swift demangler output | Bug Fix |
 
 ## Not Included (Deferred to 2.6.0)
 
