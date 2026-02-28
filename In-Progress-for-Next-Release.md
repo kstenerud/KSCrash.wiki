@@ -43,6 +43,7 @@ Key safety properties:
 - Timer context stored directly on monitor struct (no heap allocation, no UAF)
 - `addContextualInfoToEvent` deletes incomplete hang report+sidecar on fatal crash
 - Watchdog thread created detached to avoid TSan false positives
+- `selfFreeOnExit` read before signaling `threadExitSemaphore` to avoid use-after-free on rapid enable/disable cycles
 
 **Key files:** `Sources/KSCrashRecording/Monitors/KSCrashMonitor_Watchdog.c/.h`, `Sources/KSCrashRecording/Monitors/KSCrashMonitor_WatchdogSidecar.h`, `Sources/KSCrashRecording/Monitors/KSCrashMonitor_WatchdogStitch.m`
 
@@ -50,9 +51,37 @@ Key safety properties:
 
 A file-based system for monitors to store auxiliary data alongside crash reports without modifying JSON during crash handling.
 
-Each monitor gets a subdirectory under `<installPath>/Sidecars/<monitorId>/`. Sidecar files are named `<reportID>.ksscr`. Monitors receive a `getSidecarPath` callback during `init()` to request sidecar paths, and implement a `stitchReport` callback on `KSCrashMonitorAPI` to merge sidecar data into reports at delivery time (next app launch, safe context). The report store auto-cleans sidecars when reports are deleted.
+### Per-Report Sidecars
+
+Each monitor gets a subdirectory under `<installPath>/Sidecars/<monitorId>/`. Sidecar files are named `<reportID>.ksscr`. Monitors receive a `getReportSidecarPath` callback during `init()` to request sidecar paths, and implement a `stitchReport` callback on `KSCrashMonitorAPI` to merge sidecar data into reports at delivery time (next app launch, safe context). The report store auto-cleans sidecars when reports are deleted.
 
 This is critical for the watchdog monitor, which needs to update report metadata (end-timestamp, task role) while a hang is in progress. Doing ObjC JSON parsing during hang detection would risk deadlocking on the same runtime locks being monitored.
+
+### Per-Run Sidecars
+
+Monitors can also store data that applies to an entire process run rather than a single crash report. Per-run sidecars live at `<installPath>/RunSidecars/<runID>/<monitorId>.ksscr` — one file per process run per monitor.
+
+Monitors receive `getRunSidecarPath` and `getRunSidecarPathForRunID` callbacks. The former provides a path for the current run (creates directories automatically). The latter looks up a previous run's sidecar by run ID (read-only, no directory creation). Run IDs are validated via `uuid_parse()` before path construction to prevent path traversal.
+
+At report delivery time, run sidecars are stitched first, then per-report sidecars, so per-report data can override per-run data. Orphaned run sidecar directories (those with no matching reports) are cleaned up automatically during `kscrs_initialize`.
+
+### Directory Layout
+
+```
+<installPath>/
+├── Reports/
+│   └── myapp-report-00789abc00000001.json
+├── Sidecars/                                          (per-report)
+│   ├── Watchdog/
+│   │   └── 00789abc00000001.ksscr
+│   └── AnotherMonitor/
+│       └── 00789abc00000001.ksscr
+└── RunSidecars/                                       (per-run)
+    └── a1b2c3d4-e5f6-7890-abcd-ef1234567890/
+        ├── Lifecycle.ksscr
+        ├── System.ksscr
+        └── Watchdog.ksscr
+```
 
 **Key files:** `Sources/KSCrashRecordingCore/KSCrashReportStoreC.c`, `Sources/KSCrashRecording/KSCrashC.c`, `Sources/KSCrashRecordingCore/include/KSCrashMonitorContext.h`, `Sources/KSCrashRecordingCore/include/KSCrashMonitorAPI.h`
 
@@ -60,7 +89,84 @@ This is critical for the watchdog monitor, which needs to update report metadata
 
 A UUID generated once during `kscrash_install()`, stored in a read-only buffer, and included in all crash reports under `report.run_id`. `kscrash_getRunID()` is async-signal-safe (returns pointer to static buffer). The report store skips sending reports whose `run_id` matches the current process — they may still be updated by monitors like the watchdog.
 
+### Run ID Rotation
+
+`kscrash_install()` now persists the run ID to `Data/last_run_id` and reads the previous run's ID on next launch. This lets monitors (Lifecycle, System) find the previous run's sidecar to determine `crashedLastLaunch` and carry forward cumulative counters. `kscrash_getLastRunID()` returns the previous run's UUID or NULL on first launch. UUID validation when reading `last_run_id` from disk prevents path traversal.
+
 **Key files:** `Sources/KSCrashRecording/KSCrashC.c/.h`, `Sources/KSCrashRecording/KSCrashReportC.c`, `Sources/KSCrashRecording/KSCrashReportStore.m`
+
+## Lifecycle Monitor
+
+Replaces the old `KSCrashMonitor_AppState` (which used JSON-based `CrashState.json`) with a new `KSCrashMonitor_Lifecycle` that stores lifecycle data in an mmap'd binary struct via the run sidecar system.
+
+`KSCrash_LifecycleData` is a fixed-layout struct mmap'd to a run sidecar file. The kernel flushes it to disk automatically, so no explicit writes are needed during state transitions. The monitor subscribes to `KSCrashAppStateTracker` to track app lifecycle events (active, background, foreground, terminate).
+
+`cleanShutdown` defaults to `false`; clean exit paths (`willTerminate`, `exiting`) and clean-exit fatal signals (SIGTERM) set it to `true`. Dirty crash handlers (SIGSEGV, SIGABRT, etc.) explicitly set it to `false`. On next launch, `cleanShutdown == false` means the previous run ended abnormally — this is how `crashedLastLaunch` is determined.
+
+At report delivery time, `KSCrashMonitor_LifecycleStitch` reads the binary sidecar and produces the `application_stats` JSON section via the existing `stitchReport` callback.
+
+### What was removed
+- `KSCrashMonitor_AppState.c/.h` — the JSON-based state file, its notification-driven updates, and `kscrashstate_notifyAppCrash()`
+- The `AppState` struct from `KSCrash_MonitorContext` — lifecycle data is no longer written inline into crash reports
+- UIKit notification observers and `+load`/`+initialize` hooks from `KSCrash.m` — the Lifecycle monitor subscribes to `KSCrashAppStateTracker` directly
+
+**Key files:** `Sources/KSCrashRecording/Monitors/KSCrashMonitor_Lifecycle.h/.m`, `Sources/KSCrashRecording/Monitors/KSCrashMonitor_LifecycleStitch.m`
+
+## System Monitor Sidecar
+
+The system monitor (`KSCrashMonitor_System`) has been converted from writing system info inline into crash reports to storing it in an mmap'd run sidecar. System info (device model, OS version, CPU type, memory, disk space, bundle info, etc.) is collected once during install and written to a binary sidecar. At report delivery time, `KSCrashMonitor_SystemStitch` reads the sidecar and produces the `system` JSON section.
+
+This removes a large block of data collection from the crash-time code path. Previously, system info was gathered fresh for every crash report. Now it's collected once at install time and stitched in later from the sidecar — faster, simpler, and safer.
+
+**Key files:** `Sources/KSCrashRecording/Monitors/KSCrashMonitor_System.m`, `Sources/KSCrashRecording/Monitors/KSCrashMonitor_SystemStitch.m`
+
+## Last Exception Backtrace
+
+For NSException crashes, the report now includes a `last_exception_backtrace` section containing the exception's call stack as a proper backtrace with symbolicated frames, binary image references, and compact unwind data. Previously, the exception's stack was only available as raw addresses in the `nsexception` error section. The new backtrace is written in the same format as thread backtraces, so backends can symbolicate it with the same tooling.
+
+**Key files:** `Sources/KSCrashRecording/KSCrashReportC.c`
+
+## `is_fatal` / `is_clean_exit` / `cleanShutdown` Semantics
+
+Three fields work together to classify how a process ended. They live at different layers and serve different purposes:
+
+- **`isFatal`** (report field: `is_fatal`) — whether this event killed (or will kill) the process. Fatal events produce crash reports; non-fatal events are informational (user reports, profiler snapshots, standalone hang breadcrumbs).
+- **`isCleanExit`** (report field: `is_clean_exit`) — only meaningful when `isFatal = true`. Distinguishes a *clean* process exit (e.g., SIGTERM from the OS during normal app termination) from a *dirty* crash (SIGSEGV, SIGABRT, watchdog kill, etc.). Backends can use this to avoid counting clean exits as crashes. Only written to the report JSON when `isFatal` is true.
+- **`cleanShutdown`** (lifecycle sidecar field) — per-run flag that starts `false` and is set to `true` by two paths: (1) the Lifecycle observer when the app reaches a normal exit (`willTerminate` / `exiting`), and (2) the fatal event handler for clean-exit crashes like SIGTERM (via `isCleanExit`). Crash handlers for dirty crashes (SIGSEGV, SIGABRT, etc.) explicitly set it to `false`. On the next launch, `cleanShutdown == false` means the previous run ended abnormally — this is how `crashedLastLaunch` is determined.
+
+### Monitor Event Matrix
+
+The `-` entries mean the field is not set by that event. `unchanged` means the event does not modify `cleanShutdown` — it retains whatever value the lifecycle sidecar already has (defaults to `false`).
+
+| Event | Monitor | `isFatal` | `isCleanExit` | `cleanShutdown` |
+|---|---|---|---|---|
+| Signal (SIGABRT, SIGSEGV, etc.) | Signal | `true` | `false` | `false` |
+| SIGTERM | Signal | `true` | `true` | `true` |
+| Mach exception | MachException | `true` | `false` | `false` |
+| C++ exception | CPPException | `true` | `false` | `false` |
+| NSException (real crash) | NSException | `true` | `false` | `false` |
+| NSException (user-reported) | NSException | `false` | - | unchanged |
+| Deadlock | Deadlock | `true` | `false` | `false` |
+| Watchdog (standalone hang, written) | Watchdog | `false` | - | unchanged |
+| Watchdog (unrecovered, SIGKILL) | WatchdogStitch | `true` | `false` | `false` (never set) |
+| Watchdog (recovered, stitched) | WatchdogStitch | `false` | - | unchanged |
+| User report (terminate) | User | `true` | `false` | `false` |
+| User report (non-fatal) | User | `false` | - | unchanged |
+| Memory (breadcrumb, current run) | Memory | `false` | - | unchanged |
+| Memory (OOM confirmed, stitched) | Memory | `true` | `false` | `false` (never set) |
+| MetricKit | MetricKit | `true` | `false` | unchanged |
+| Profiler | Profiler | `false` | - | unchanged |
+| Recrash (crash-in-handler) | Monitor.c | `true` | `false` | `false` |
+| Normal exit (UIKit terminating) | Lifecycle observer | - | - | `true` |
+
+**Key rules:**
+- When `isFatal = true`, `isCleanExit` must be explicitly set.
+- When `isFatal = false`, `isCleanExit` is not set (zero-init, meaningless).
+- `cleanShutdown` is only set to `true` by the Lifecycle observer on normal exit, or by the fatal event handler for clean-exit signals (SIGTERM). Dirty crash handlers explicitly set it to `false`. Events that don't interact with the lifecycle sidecar leave it unchanged.
+- MetricKit reports crashes from a *previous* run, so it doesn't affect the current run's `cleanShutdown`. Its skeleton report uses `isFatal=0` to avoid mutating lifecycle state; `isFatal`/`isCleanExit` are set in post-processing on the final `CrashError`.
+- SIGKILL (watchdog timeout) can't be caught, so `cleanShutdown` stays `false` by default — the process never got a chance to set it.
+
+**Key files:** `Sources/KSCrashRecordingCore/include/KSCrashExceptionHandlingRequirements.h`, `Sources/KSCrashRecording/KSCrashReportC.c`, `Sources/KSCrashRecording/Monitors/KSCrashMonitor_Lifecycle.m`, `Sources/KSCrashRecording/Monitors/KSCrashMonitor_WatchdogStitch.m`
 
 ## MetricKit Monitor
 
@@ -70,7 +176,7 @@ An external monitor plugin (`MetricKitMonitor`) subscribes to `MXMetricManagerSu
 
 ### Threadcrumb Run ID Correlation
 
-Threadcrumb encodes the KSCrash run ID into a parked thread's call stack so it can be recovered from MetricKit crash reports via symbolication. Each of the 32 hex digits of the run ID maps to a unique function symbol (`__kscrash__A__`, `__kscrash__B__`, etc.). These functions are chained recursively to build a stack that mirrors the message, then the thread parks.
+Threadcrumb encodes the KSCrash run ID into a parked thread's call stack so it can be recovered from MetricKit crash reports via symbolication. Each of the 32 hex digits of the run ID maps to a unique function symbol (`__kscrash__A__`, `__kscrash__B__`, etc.). These functions are chained recursively to build a stack that mirrors the message, then the thread parks. The threadcrumb thread runs at `QOS_CLASS_USER_INTERACTIVE` to ensure it appears in MetricKit diagnostic payloads.
 
 On decode, the monitor looks for a thread with exactly 39 frames, extracts the 32 data frames (positions 4-35), computes an XOR-with-rotation hash from the addresses, and looks up a sidecar file (`MetricKit/<hash>.stacksym`) containing the original run ID.
 
@@ -118,7 +224,7 @@ Thread safety via `UnfairLock` (os_unfair_lock). Not async-signal-safe; only use
 
 A pure-Swift library for decoding KSCrash JSON crash reports into strongly-typed `Codable` structs. The top-level type is `CrashReport<UserData>` — generic over a user-provided data type (or `NoUserData` to ignore it). `BasicCrashReport` is a convenience alias for `CrashReport<NoUserData>`.
 
-Covers the full report structure: binary images with UUIDs, crash error details (mach, signal, NSException, C++ exception, hang, deadlock, memory termination, profile), thread state with backtraces and registers, system info, process state, debug info, and recrash reports.
+Covers the full report structure: binary images with UUIDs, crash error details (mach, signal, NSException, C++ exception, hang, deadlock, memory termination, profile), thread state with backtraces and registers, system info, process state, debug info, and recrash reports. `CrashError` includes `isFatal` and `isCleanExit` optional fields matching the report JSON semantics.
 
 Handles version compatibility (v2.x dictionary format and v3.x+ semver strings), dual timestamp formats (microseconds since epoch and ISO 8601), and unknown enum values for forward compatibility. All types conform to `Sendable`.
 
@@ -193,6 +299,10 @@ Added `WithTruncation` variants of backtrace capture that set a bool output indi
 ## ARM64 Spurious Frame Fix
 
 Fixed spurious frames after thread entry points (`thread_start`, `_pthread_start`) where compact unwind or DWARF returned stale data with invalid frame pointers. The fix tracks whether the frame pointer was actually restored from unwind info (`framePointerRestored` flag) — only treating FP==0 as end-of-stack when FP was genuinely restored, not when it was passed through unchanged by a frameless function.
+
+## Simulator `os_version` Fix
+
+Fixed `os_version` reporting the host macOS build number instead of the simulator runtime build number. Now correctly queries the simulated OS version when running in a simulator environment.
 
 ## visionOS Support
 
