@@ -47,6 +47,40 @@ Key safety properties:
 
 **Key files:** `Sources/KSCrashRecording/Monitors/KSCrashMonitor_Watchdog.c/.h`, `Sources/KSCrashRecording/Monitors/KSCrashMonitor_WatchdogSidecar.h`, `Sources/KSCrashRecording/Monitors/KSCrashMonitor_WatchdogStitch.m`
 
+## Startup Hang Suppression and Transition State
+
+Extends the Watchdog monitor with app transition state tracking and suppresses non-fatal hang reports that occur during app launch.
+
+### App Transition State
+
+`KSCrashAppTransitionState` defines nine lifecycle states: `Startup`, `StartupPrewarm`, `Launching`, `Foregrounding`, `Active`, `Deactivating`, `Background`, `Terminating`, `Exiting`. The state is tracked by `KSCrashAppStateTracker` via UIKit lifecycle notifications and accessible at any time via `kslifecycle_currentTransitionState()` (atomic load, thread-safe).
+
+### Transition State in Hang Reports
+
+The Watchdog sidecar now stores transition state alongside task role at both hang start and end:
+
+- `startTransitionState` — app lifecycle phase when hang was first detected
+- `endTransitionState` — app lifecycle phase when hang ended (or process died)
+- `startRole` / `endRole` — Mach task role at each point
+
+These are stitched into reports under the `hang` section as human-readable strings (e.g., `"Launching"`, `"Active"`).
+
+### Suppression Logic
+
+When a hang resolves, `finalizeResolvedHang()` checks whether the hang started during a launch phase:
+
+```c
+bool startedDuringStartup = hang.transitionState <= KSCrashAppTransitionStateLaunching;
+```
+
+If `startedDuringStartup` is true, the report and sidecar are deleted instead of finalized. This covers three states: `Startup`, `StartupPrewarm`, and `Launching`.
+
+Hangs that start after the app becomes Active (or during Foregrounding, Deactivating, Background) are kept and finalized normally, since those represent genuine responsiveness issues.
+
+If the OS kills the app during a startup hang (before it resolves), the report survives and is stitched as a fatal watchdog termination on next launch. Suppression only applies to recovered hangs.
+
+**Key files:** `Sources/KSCrashRecording/Monitors/KSCrashMonitor_Watchdog.c`, `Sources/KSCrashRecording/Monitors/KSCrashMonitor_WatchdogStitch.m`, `Sources/KSCrashRecording/include/KSCrashAppTransitionState.h`
+
 ## Monitor Sidecar Infrastructure
 
 A file-based system for monitors to store auxiliary data alongside crash reports without modifying JSON during crash handling.
@@ -112,6 +146,18 @@ At report delivery time, `KSCrashMonitor_LifecycleStitch` reads the binary sidec
 
 **Key files:** `Sources/KSCrashRecording/Monitors/KSCrashMonitor_Lifecycle.h/.m`, `Sources/KSCrashRecording/Monitors/KSCrashMonitor_LifecycleStitch.m`
 
+## Task Role Tracking
+
+The Lifecycle monitor now tracks the Mach kernel's `task_role_t` for the process, providing more precise foreground/background classification than UIKit lifecycle events alone.
+
+`kstaskrole_current()` queries the kernel for the current task role (e.g., `TASK_FOREGROUND_APPLICATION`, `TASK_BACKGROUND_APPLICATION`). `kstaskrole_toString()` converts it to a human-readable string for reports.
+
+The task role is updated in two places: (1) on every app state transition observed by the Lifecycle monitor, and (2) by a 1-second heartbeat timer on a `QOS_CLASS_UTILITY` dispatch queue that catches role changes not tied to UIKit notifications. The heartbeat uses `KSSpinLock` to guard the mmap'd sidecar write.
+
+The `taskRole` field in `KSCrash_LifecycleData` is stitched into reports at delivery time, allowing backends to correlate crashes with the kernel-level foreground/background state rather than relying solely on UIKit state which can lag.
+
+**Key files:** `Sources/KSCrashRecording/Monitors/KSCrashMonitor_Lifecycle.h/.m`, `Sources/KSCrashRecording/include/KSTaskRole.h`
+
 ## System Monitor Sidecar
 
 The system monitor (`KSCrashMonitor_System`) has been converted from writing system info inline into crash reports to storing it in an mmap'd run sidecar. System info (device model, OS version, CPU type, memory, disk space, bundle info, etc.) is collected once during install and written to a binary sidecar. At report delivery time, `KSCrashMonitor_SystemStitch` reads the sidecar and produces the `system` JSON section.
@@ -119,6 +165,135 @@ The system monitor (`KSCrashMonitor_System`) has been converted from writing sys
 This removes a large block of data collection from the crash-time code path. Previously, system info was gathered fresh for every crash report. Now it's collected once at install time and stitched in later from the sidecar — faster, simpler, and safer.
 
 **Key files:** `Sources/KSCrashRecording/Monitors/KSCrashMonitor_System.m`, `Sources/KSCrashRecording/Monitors/KSCrashMonitor_SystemStitch.m`
+
+## Resource Monitor
+
+Continuously tracks CPU, memory, thermal state, battery, thread count, and data protection status across the entire process lifetime. All data is stored in a 112-byte mmap'd run sidecar (`KSCrash_ResourceData`) that the kernel flushes automatically, so no explicit I/O happens during normal operation.
+
+Data sources are polled or observed independently:
+
+- **Memory** — `KSCrashAppMemoryTracker` observer. Tracks footprint (bytes used), remaining (bytes until limit), and limit. Classifies pressure and level into four states: Normal, Warn, Urgent, Critical.
+- **CPU** — `KSCrashCPUTracker` polls `proc_pidinfo(PROC_PIDTASKINFO)` every 5 seconds. Stores instantaneous user/system permil and a sliding-window average (see CPU State Tracking below). Core count is set once at enable time.
+- **Thermal** — `NSProcessInfoThermalStateDidChangeNotification`. Four states: nominal, fair, serious, critical.
+- **Battery** (iOS only) — `UIDeviceBatteryLevelDidChangeNotification` and `UIDeviceBatteryStateDidChangeNotification`. Level is 0–100; 255 means unavailable (macOS, simulator, tvOS, watchOS).
+- **Low Power Mode** — `NSProcessInfoPowerStateDidChangeNotification`.
+- **Data Protection** — `UIApplicationProtectedDataDidBecomeAvailable` / `WillBecomeUnavailable`.
+- **Thread count** — read from `proc_pidinfo` alongside CPU data.
+
+Each metric stores a monotonic nanosecond timestamp of its last update (`memoryUpdatedAtNs`, `cpuUpdatedAtNs`, etc.). RunContext uses these to determine which resource area changed most recently before a termination.
+
+All updates go through a `resourceUpdate()` block that holds `os_unfair_lock` for the duration of the write. The sidecar is validated on read by a magic field (`0x6b737273` / `'ksrs'`) and a version byte (currently 1).
+
+At report delivery time, `KSCrashMonitor_ResourceStitch` reads the sidecar and merges resource data into the `report.system` section: memory footprint/remaining/limit, CPU usage and state, battery level and state, thermal state, thread count, and low power mode.
+
+**Key files:** `Sources/KSCrashRecording/Monitors/KSCrashMonitor_Resource.h/.m`, `Sources/KSCrashRecording/Monitors/KSCrashMonitor_ResourceStitch.m`
+
+## CPU State Tracking
+
+Adds sliding-window CPU usage monitoring with three classification states that feed into both non-fatal exception reports and termination detection.
+
+`KSCrashCPUTracker` is an Objective-C singleton that polls `proc_pidinfo(PROC_PIDTASKINFO)` every 5 seconds on a `QOS_CLASS_UTILITY` dispatch queue. Cumulative user/system CPU times (Mach ticks converted to nanoseconds) are stored in a 48-entry ring buffer, providing ~235 seconds of history.
+
+### State Classification
+
+For each poll, the tracker computes the average CPU usage fraction over a sliding window:
+
+- **Normal** — below thresholds
+- **Warning** — average usage >= 50% of total CPU capacity sustained over 180 seconds
+- **Critical** — average usage >= 80% of total CPU capacity sustained over 60 seconds
+
+The thresholds are derived from Apple's MetricKit CPU exception diagnostics. Classification requires the ring buffer to span the full window duration before triggering (incomplete windows are ignored).
+
+### Resource Sidecar Integration
+
+On each poll, the Resource monitor's CPU observer writes the latest snapshot to the mmap'd sidecar: instantaneous user/system permil, sliding-window average, core count, state, thread count, and (when state > Normal) the CPU time and wall time accumulated in the active window. The `cpuUpdatedAtNs` timestamp lets RunContext determine if CPU was the most recent area of concern before a termination.
+
+### Non-Fatal CPU Exception Reports
+
+When `KSCrashConfiguration.reportsCPUExceptions` is enabled, upward state transitions (normal->warning, warning->critical) emit a non-fatal `EXC_RESOURCE` report. The Mach exception code encodes the resource type (`RESOURCE_TYPE_CPU`), flavor (`FLAVOR_CPU_MONITOR`), observation window, limit percentage, and observed percentage. The main thread is used as the offending thread (CPU pressure is process-wide). All threads are captured for diagnosis.
+
+### Observer System
+
+Block-based observers receive notifications on each poll with a change type bitmask (`State` and/or `Usage`). Observers are stored as weak references to prevent retention cycles.
+
+**Key files:** `Sources/KSCrashRecording/include/KSCrashCPUTracker.h`, `Sources/KSCrashRecording/KSCrashCPUTracker.m`, `Sources/KSCrashRecording/Monitors/KSCrashMonitor_Resource.h/.m`
+
+## RunContext and Termination Detection
+
+RunContext is a shared state aggregator that reads the previous run's sidecars (Lifecycle, Resource, System) and classifies how the process ended. The Termination monitor then uses that classification to inject retroactive crash reports for kills the OS didn't explicitly signal.
+
+### Decision Algorithm
+
+`ksruncontext_init()` runs during startup, after all monitors are enabled and current-run sidecars are populated. It reads the last run ID from `kscrash_getLastRunID()`, loads the three sidecars for that run, and applies a priority-based classification:
+
+1. **No previous run** -> `FirstLaunch` (no report)
+2. **Lifecycle definitive flags** (checked first, never overridden):
+   - `cleanShutdown == true` -> `Clean` (no report)
+   - `fatalReported == true` -> `Crash` (report already exists)
+   - `hangInProgress == true` -> `Hang` (report already exists)
+3. **System changes** (explain unclean exit without a crash):
+   - OS version mismatch -> `OSUpgrade` (no report)
+   - App bundle version mismatch -> `AppUpgrade` (no report)
+   - Boot timestamp delta > 30 seconds -> `Reboot` (no report)
+4. **Resource heuristics** (last observed snapshot before death):
+   - `memoryLevel >= Critical` -> `MemoryLimit`
+   - `memoryPressure >= Critical` -> `MemoryPressure`
+   - `cpuState >= Critical` -> `CPU`
+   - `thermalState >= Critical (3)` -> `Thermal`
+   - `batteryLevel <= 1%` AND unplugged -> `LowBattery`
+5. **Default** -> `Unexplained`
+
+Resource heuristics, `Hang`, and `Unexplained` all produce retroactive reports.
+
+### Report Injection
+
+The Termination monitor's `notifyPostSystemEnable` callback reads `ksruncontext_previousRunContext()` and, for reasons that produce reports, injects a synthetic crash report via `kscrash_addUserReport()`. The report includes:
+
+- Error type `"Termination"` with the reason string
+- `isFatal = true`, `isCleanExit = false`
+- Synthetic SIGKILL signal for backward compatibility with backends
+- Timestamp converted from the most recent resource update (monotonic -> wall clock using the Lifecycle monitor's reference pair)
+- The previous run's ID, so the report is associated with the correct session
+
+### Startup Order
+
+The initialization sequence is load-bearing:
+
+1. `kscm_enableMonitors()` — install handlers, create current-run sidecars
+2. `kscm_notifyPostMonitorsEnabled()` — populate current-run sidecar data
+3. `ksruncontext_init()` — read *previous* run's sidecars, classify termination
+4. `kscm_notifyPostSystemEnable()` — Termination monitor injects reports based on RunContext
+
+**Key files:** `Sources/KSCrashRecording/KSCrashRunContext.h/.m`, `Sources/KSCrashRecording/Monitors/KSCrashMonitor_Termination.m`, `Sources/KSCrashRecording/include/KSTerminationReason.h/.c`
+
+## UserInfo Monitor and KSKeyValueStore
+
+A typed key-value store backed by an mmap'd append-only log file, designed for zero-cost crash-time persistence of user-supplied metadata.
+
+### KSKeyValueStore
+
+The storage engine uses a 12-byte file header (magic `0x6b736b76` / `'kskv'`, version, write offset) followed by variable-length records. Each record has a 5-byte header (key length, type byte, value length) followed by key and value bytes. Supported types: String (UTF-8), Int64, UInt64, Double, Bool, Date (nanoseconds since epoch), and Removed (tombstone).
+
+Records are append-only with last-write-wins semantics. Writing a key that already exists appends a new record; the old one becomes dead. Iteration resolves duplicates by scanning forward for superseding records and only invoking callbacks for the final value of each key. Removal writes a tombstone record that overrides any prior value.
+
+When the buffer fills, compaction runs in-place: a temporary buffer is allocated, live records are copied (skipping superseded ones), and the result is written back. If compaction doesn't free enough space, the file is grown via `ftruncate()` + `mmap()` (doubling capacity each time). Both operations run under the caller's lock but never in a crash handler, so `malloc` is safe.
+
+Keys are truncated at 256 bytes and string values at 1024 bytes, both with UTF-8-safe boundary detection via `utf8SafeTruncate()`.
+
+### UserInfo Monitor
+
+The monitor wraps `KSKeyValueStore` with `os_unfair_lock` synchronization. It creates an mmap'd store at `RunSidecars/<runID>/UserInfo.ksscr` during `setEnabled(true)` with a 4KB initial capacity.
+
+Public API is exposed at two layers:
+
+- **C** — `kscrash_setUserInfoString()`, `kscrash_setUserInfoInt()`, `kscrash_setUserInfoDouble()`, `kscrash_setUserInfoBool()`, `kscrash_setUserInfoDate()`, `kscrash_removeUserInfoValue()`
+- **Objective-C** — `KSCrash+UserInfo` category with `NSString`/`NSInteger`/`NSDate` wrappers
+
+All setters are no-ops before `kscrash_install()` (store is NULL).
+
+At report delivery time, `KSCrashMonitor_UserInfoStitch` opens the sidecar in read-only mode (heap copy, no mmap), iterates with last-write-wins resolution, and merges the results into the report's `user` section. Tombstones delete keys from the existing user section. If nothing changed, the original report dictionary is returned (no copy).
+
+**Key files:** `Sources/KSCrashRecordingCore/KSKeyValueStore.c/.h`, `Sources/KSCrashRecording/Monitors/KSCrashMonitor_UserInfo.c/.h`, `Sources/KSCrashRecording/Monitors/KSCrashMonitor_UserInfoStitch.m`, `Sources/KSCrashRecording/KSCrash+UserInfo.h/.m`
 
 ## Last Exception Backtrace
 
@@ -154,6 +329,8 @@ The `-` entries mean the field is not set by that event. `unchanged` means the e
 | User report (non-fatal) | User | `false` | - | unchanged |
 | Memory (breadcrumb, current run) | Memory | `false` | - | unchanged |
 | Memory (OOM confirmed, stitched) | Memory | `true` | `false` | `false` (never set) |
+| Termination (retroactive) | Termination | `true` | `false` | unchanged (never set) |
+| CPU exception (non-fatal) | Resource | `false` | - | unchanged |
 | MetricKit | MetricKit | `true` | `false` | unchanged |
 | Profiler | Profiler | `false` | - | unchanged |
 | Recrash (crash-in-handler) | Monitor.c | `true` | `false` | `false` |
@@ -164,6 +341,7 @@ The `-` entries mean the field is not set by that event. `unchanged` means the e
 - When `isFatal = false`, `isCleanExit` is not set (zero-init, meaningless).
 - `cleanShutdown` is only set to `true` by the Lifecycle observer on normal exit, or by the fatal event handler for clean-exit signals (SIGTERM). Dirty crash handlers explicitly set it to `false`. Events that don't interact with the lifecycle sidecar leave it unchanged.
 - MetricKit reports crashes from a *previous* run, so it doesn't affect the current run's `cleanShutdown`. Its skeleton report uses `isFatal=0` to avoid mutating lifecycle state; `isFatal`/`isCleanExit` are set in post-processing on the final `CrashError`.
+- Termination monitor injects retroactive reports for the *previous* run, so it doesn't touch the current run's `cleanShutdown`.
 - SIGKILL (watchdog timeout) can't be caught, so `cleanShutdown` stays `false` by default — the process never got a chance to set it.
 
 **Key files:** `Sources/KSCrashRecordingCore/include/KSCrashExceptionHandlingRequirements.h`, `Sources/KSCrashRecording/KSCrashReportC.c`, `Sources/KSCrashRecording/Monitors/KSCrashMonitor_Lifecycle.m`, `Sources/KSCrashRecording/Monitors/KSCrashMonitor_WatchdogStitch.m`
@@ -198,6 +376,79 @@ UUID extraction (from `LC_UUID` load command) happens once at image load time an
 
 **Key files:** `Sources/KSCrashRecording/KSCrashReportC.c`, `Sources/KSCrashRecordingCore/KSBinaryImageCache.c/.h`
 
+## Stitch Pipeline Refactor
+
+Report delivery was refactored from a multi-pass JSON round-trip to a single decode-encode pass.
+
+### Old Approach
+
+Each stitch callback received a JSON string, decoded it to a dictionary, mutated it, and re-encoded it back to JSON. With fixup + run sidecars + per-report sidecars, a single report read involved ~6 full JSON encode/decode cycles.
+
+### New Approach
+
+1. **Decode once** — raw JSON bytes -> `NSDictionary` at the top
+2. **Fixup** — timestamp conversion in-place on the dictionary
+3. **Stitch all** — each monitor's callback receives the dictionary, mutates it, and returns a new dictionary (CF Create Rule: +1 retained, caller releases)
+4. **Encode once** — final dictionary -> JSON at the bottom
+
+The stitch callback signature changed from `char* stitchReport(const char *json, ...)` to `CFDictionaryRef createStitchedReport(CFDictionaryRef dict, ...)`. Callbacks that make no changes `CFRetain` the input and return it. `NULL` return signals failure.
+
+Finalized reports (those with `report.finalized = true`) skip stitching entirely and return the raw bytes as-is.
+
+The report store file was renamed from `.c` to `.m` to enable ARC for dictionary lifetime management.
+
+**Key files:** `Sources/KSCrashRecording/KSCrashReportStoreC.m`, `Sources/KSCrashRecordingCore/include/KSCrashMonitorAPI.h`
+
+## Non-Fatal Report Finalization
+
+Non-fatal reports (recovered hangs, user reports, CPU exception reports) can now be finalized immediately with live system data instead of waiting until next app launch when the data would be stale.
+
+### Mechanism
+
+`handleException()` in `KSCrashMonitor.c` accepts a `finalize` parameter. When `finalize = true` and `isFatal = false`, after threads are resumed and the exception slot is freed, it calls `kscrs_finalizeReport()`. This runs the full stitch pipeline (fixup -> run sidecars -> per-report sidecars) in normal app context (not signal handler), sets `report.finalized = true`, and writes the result back to disk via atomic rename (write to `.tmp`, then `rename()`).
+
+On the next app launch, the finalized flag tells the report store to skip stitching and return the report as-is. Sidecars are left on disk (inert) and cleaned up when the report is deleted after consumption.
+
+If any stitch callback returns `NULL` during finalization, the operation is aborted and the report is left unfinalized for retry on next launch.
+
+### Recovered Hang Finalization
+
+The Watchdog monitor manages its own finalization path. When the main thread resumes and the hang resolves, `finalizeResolvedHang()` marks the sidecar as recovered (`sidecar->recovered = true`), then calls `kscrs_finalizeReport()` synchronously in the main run loop's `kCFRunLoopBeforeWaiting` observer. The stitch callback transforms the report from crash-style indicators (SIGKILL, EXC_CRASH, 0x8badf00d) to a hang report (`error.type = "hang"`, `isFatal = false`), removing signal/mach/exitReason fields. The run sidecar is then deleted to prevent stale hang data from contaminating later reports in the same process.
+
+### Who Uses Finalization
+
+- **User monitor** — non-fatal user reports (`finalize = true`)
+- **NSException monitor** — user-reported exceptions (`finalize = true`)
+- **Resource monitor** — CPU state transition reports (`finalize = true`)
+- **Watchdog** — manages its own path via `finalizeResolvedHang()` (`finalize = false` to the generic handler)
+
+**Key files:** `Sources/KSCrashRecordingCore/KSCrashMonitor.c`, `Sources/KSCrashRecording/KSCrashReportStoreC.m`, `Sources/KSCrashRecording/Monitors/KSCrashMonitor_WatchdogStitch.m`
+
+## Infrastructure Monitor Classification
+
+Monitors are now classified as either **infrastructure** (always enabled) or **crash detectors** (user-configurable).
+
+### Infrastructure Monitors
+
+Four monitors provide context that every report depends on, regardless of which crash detectors are active:
+
+- **System** — device model, OS version, CPU type, memory
+- **Lifecycle** — clean shutdown tracking, app state, task role
+- **UserInfo** — user-supplied metadata
+- **Resource** — CPU, memory, thermal, battery snapshots
+
+These are force-enabled via a `KSCrashMonitorTypeRequired` mask that is OR'd into the user's monitor selection in `setMonitors()`. Users cannot disable them.
+
+### Crash Detectors
+
+The remaining monitors detect specific crash types and are fully configurable: MachException, Signal, CPPException, NSException, MainThreadDeadlock, UserReported, Zombie, Termination, Watchdog.
+
+### 2.5.1 Compatibility Mask
+
+`KSCrashMonitorType251Compatible` provides a convenience mask for users upgrading from 2.5.1 who want the same set of crash detectors without opting into new monitors (Termination, Watchdog). Infrastructure monitors are still force-enabled on top of this mask.
+
+**Key files:** `Sources/KSCrashRecording/include/KSCrashMonitorType.h`, `Sources/KSCrashRecording/KSCrashC.c`
+
 ## Async-Safe Monitor Disable
 
 Fixes a crash in the monitor disable path during crash handling. When `kscm_disableAllMonitors()` was called from a signal handler, it attempted to disable all monitors including non-async-safe ones (Memory, Deadlock, Watchdog) whose `setEnabled()` uses ObjC messaging. If the crash occurred while the ObjC runtime lock was held, this caused a recursive lock abort.
@@ -205,6 +456,40 @@ Fixes a crash in the monitor disable path during crash handling. When `kscm_disa
 Introduces `kscmr_disableAsyncSafeMonitors()` which only disables monitors that declare `KSCrashMonitorFlagAsyncSafe`. Currently only Signal and MachException declare this flag — their `setEnabled()` directly manipulates signal handlers and Mach exception ports (pure C). Non-async-safe monitors are skipped since they don't need cleanup at crash time.
 
 **Key files:** `Sources/KSCrashRecordingCore/KSCrashMonitorHelper.c/.h`, `Sources/KSCrashRecordingCore/KSCrashMonitor.c`
+
+## SIGTERM Graceful Handling
+
+SIGTERM is now treated as a fatal but clean exit. In the signal handler, when `sigNum == SIGTERM`:
+
+- `isFatal = true` — monitors are notified and async-safe monitors are disabled
+- `isCleanExit = true` — the Lifecycle monitor sets `cleanShutdown = true`
+- `shouldRecordAllThreads = false` — no thread suspension
+- `shouldWriteReport = false` — no report is written to disk
+
+This means SIGTERM updates the lifecycle sidecar for proper `crashedLastLaunch` accounting (clean shutdown) without producing a crash report or incurring the overhead of suspending threads. On next launch, RunContext sees `cleanShutdown = true` and classifies the previous run as `Clean`.
+
+**Key files:** `Sources/KSCrashRecording/Monitors/KSCrashMonitor_Signal.c`
+
+## Async-Signal-Safe String Conversion
+
+Replaced `snprintf()` in crash-time code paths with two new async-signal-safe functions. `snprintf` acquires locale locks internally (`FLOCKFILE`/`__current_locale()` in Apple's libc), which can deadlock if the crash interrupted a locale operation.
+
+- **`ksstring_uint64ToHex()`** — converts `uint64_t` to hex string with configurable minimum digits and uppercase flag. Builds right-to-left in a 16-byte stack buffer, then copies to output.
+- **`ksstring_intToDecimal()`** — converts `int` to decimal string, handling negative numbers via `INT_MIN`-safe conversion. Uses a 12-byte stack buffer.
+
+No allocation, no locks, no libc formatting functions. Both return the number of characters written.
+
+**Key files:** `Sources/KSCrashRecordingCore/KSString.c/.h`, `Sources/KSCrashRecording/KSCrashReportC.c`
+
+## Zombie Monitor Fix
+
+Fixed two issues: an infinite loop in ObjC introspection and improper disable behavior.
+
+`ksobjc_ivarNamed()`, `ksobjc_ivarList()`, and `ksobjc_ivarValue()` could loop forever when encountering classes with NULL `ivars` pointer or zero `entsizeAndFlags`. The fix adds a guard that returns early when either condition is true.
+
+The disable mechanism was also broken: `setEnabled(false)` forced `g_isEnabled` back to `true`. The fix NULLs out `g_zombieCache` instead. The swizzled `dealloc` remains in place permanently (unswizzling is inherently complex and error-prone) but checks for a NULL cache pointer and becomes a no-op. On re-enable, the same cache buffer is reused.
+
+**Key files:** `Sources/KSCrashRecording/Monitors/KSCrashMonitor_Zombie.c`, `Sources/KSCrashRecordingCore/KSObjC.c`
 
 ## Sampling Profiler
 
