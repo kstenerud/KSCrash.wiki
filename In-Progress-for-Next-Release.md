@@ -2,7 +2,7 @@
 
 This document covers everything new since the 2.5.1 release.
 
-**Current state:** `2.6.0-beta.2` (in beta). [Full diff: `2.5.1...2.6.0-beta.2`](https://github.com/kstenerud/KSCrash/compare/2.5.1...2.6.0-beta.2)
+**Current state:** `2.6.0-beta.2` (in beta). [Release notes](https://github.com/kstenerud/KSCrash/releases/tag/2.6.0-beta.2) · [full diff: `2.5.1...2.6.0-beta.2`](https://github.com/kstenerud/KSCrash/compare/2.5.1...2.6.0-beta.2)
 
 ## Compact Unwind and DWARF CFI Stack Unwinding
 
