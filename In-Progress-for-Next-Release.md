@@ -489,21 +489,27 @@ Fixed two issues: an infinite loop in ObjC introspection and improper disable be
 
 The disable mechanism was also broken: `setEnabled(false)` forced `g_isEnabled` back to `true`. The fix NULLs out `g_zombieCache` instead. The swizzled `dealloc` remains in place permanently (unswizzling is inherently complex and error-prone) but checks for a NULL cache pointer and becomes a no-op. On re-enable, the same cache buffer is reused.
 
+`g_zombieCache` is `_Atomic(Zombie *)` with release on install/disable and acquire on the swizzled `dealloc` reader. The previous `volatile` declaration gave the install handoff no happens-before edge over the dealloc reader path, and a `NULL` store on disable wasn't guaranteed to propagate promptly. Signal-safe because C11 atomics on pointer-sized values are lock-free on the platforms KSCrash targets.
+
 **Key files:** `Sources/KSCrashRecording/Monitors/KSCrashMonitor_Zombie.c`, `Sources/KSCrashRecordingCore/KSObjC.c`
 
 ## Sampling Profiler
 
 A lightweight continuous profiler that captures backtraces of a target thread at regular intervals.
 
-Uses a `DispatchSourceTimer` on a high-priority queue. Default interval is 10ms (configurable, minimum 1ms). Samples are stored in a pre-allocated ring buffer sized for a configurable retention window (default 30 seconds). The buffer uses inline tuple storage (no heap allocation per sample) with five concrete sample types: `Sample32`, `Sample64`, `Sample128`, `Sample256`, `Sample512` — corresponding to max frame depth.
+`Profiler` and `Profile` are public protocols describing the begin/end/write contract. `TimeProfiler` is the concrete time-sampling implementation, producing `TimeProfile` snapshots. Naming follows Apple Instruments (Time Profiler, Allocations), so a future `AllocationProfiler` slots in next to `TimeProfiler` without reshaping the public surface. `TimeProfileMetrics` (per-sample capture latency percentiles) is carried alongside `TimeProfile` since those numbers only make sense for time sampling.
 
-Supports concurrent profiling sessions via `beginProfile(named:)` / `endProfile(id:)`. When a session ends, it extracts the overlapping samples from the ring buffer based on monotonic timestamps. Truncated samples (stack deeper than buffer) are discarded.
+Uses a `DispatchSourceTimer` on a high-priority queue. Default interval is 10ms (configurable, minimum 1ms). Samples are stored in a pre-allocated ring buffer sized for a configurable retention window (default 30 seconds). Storage is a single concrete `Sample` struct plus a flat `addressPool` of size `capacity * maxFrames`, allocated once in `init`. `maxFrames` is a runtime init parameter (default 128, hard-capped at `KSSC_MAX_STACK_DEPTH`). With defaults this drops ring storage from ~12 MB (the old five-tuple `Sample32`–`Sample512` generic approach) to ~1.5 MB and removes per-sample existential boxing in `TimeProfile.samples`.
+
+Supports concurrent profiling sessions via `beginProfile(named:)` / `endProfile(id:)`. When a session ends, it extracts the overlapping samples from the ring buffer. The window-start lookup binary-searches the ring (logical-index order matches chronological order) in O(log N) rather than scanning the whole prefix, so a 1s profile inside a 30s ring no longer walks 29s of stale slots. The membership rule is "sample's unwind began inside `[startNs, endNs]`": captures whose unwind began before the window opened are excluded even if their end timestamp crosses into it, which also prevents an in-flight capture that publishes after a new profile starts from being attributed to that new profile. Truncated samples (stack deeper than `maxFrames`) are counted separately and discarded.
+
+Per-sample capture path: the sampling queue unwinds into a per-profiler scratch buffer lock-free, then takes the publish lock briefly to `memcpy` into the ring slot and bump indices. Lock hold time per sample drops ~100x versus holding the lock across the full ~100-300µs unwind. Unwind defaults to `KSBacktraceUnwindMethods.fast` (compact unwind + frame pointer fallback, skipping DWARF), which is as accurate as the full chain for Apple-toolchain code at lower per-sample cost. Callers can pass `.full` (compact + DWARF + frame pointer) via the `unwindMethods` init parameter. Timer leeway is `intervalNs / 10` clamped to [10µs, 5ms] rather than a fixed 1ms, so the kernel doesn't coalesce wake-ups at high sampling frequency.
 
 Report output uses frame deduplication — all unique addresses are symbolicated once, then samples reference frame indices. Written as JSON compatible with KSCrash's report system.
 
 Thread safety via `UnfairLock` (os_unfair_lock). Not async-signal-safe; only used for profiling outside crash handlers.
 
-**Key files:** `Sources/KSCrashProfiler/` — `Profiler.swift`, `Profile.swift`, `Sample.swift`, `Private/Profile.Report.swift`
+**Key files:** `Sources/KSCrashProfiler/` — `Profiler.swift`, `Profile.swift`, `TimeProfiler.swift`, `TimeProfile.swift`, `Sample.swift`, `Private/TimeProfile.Report.swift`, `Private/TimeProfileMetrics.swift`
 
 ## Report Swift Target
 
@@ -512,6 +518,8 @@ A pure-Swift library for decoding KSCrash JSON crash reports into strongly-typed
 Covers the full report structure: binary images with UUIDs, crash error details (mach, signal, NSException, C++ exception, hang, deadlock, memory termination, profile), thread state with backtraces and registers, system info, process state, debug info, and recrash reports. `CrashError` includes `isFatal` and `isCleanExit` optional fields matching the report JSON semantics.
 
 Handles version compatibility (v2.x dictionary format and v3.x+ semver strings), dual timestamp formats (microseconds since epoch and ISO 8601), and unknown enum values for forward compatibility. All types conform to `Sendable`.
+
+The C/ObjC and Swift enum surfaces are kept in lockstep. `KSCrashExcType_Profile` is now defined as a public ObjC constant so consumers using the typed `ExceptionType` enum can reference profile reports, matching the existing `CrashErrorType.profile` mirror. `AppMemoryInfo.memoryLevel` and `memoryPressure` are typed as a new `MemoryState` enum mirroring `KSCrashAppMemoryState` (normal/warn/urgent/critical/terminal) instead of `String?`, and `appTransitionState` is typed as `AppTransitionState` to match the sibling field on `ApplicationStats`. All three follow the same `RawRepresentable` plus `unknown(String)` pattern used elsewhere in the module.
 
 **Key files:** `Sources/Report/CrashReport.swift`, `Sources/Report/Models/` (26 model files)
 
@@ -603,7 +611,10 @@ Added `.visionOS(.v1)` to the platform list in Package.swift.
 - Updated CI runners from macos-13 to macos-14
 - Security improvements for OpenSSF Scorecard
 - Dependency review for license compliance
+- Public-API breaking-change gate via `swift-api-digester`: PR CI diffs each public Swift module's API against the base branch and fails the run on a hard break (removed declaration, narrowed signature, etc.), so source-breaking changes can't land into a minor release without being explicit
 
 ## Performance Benchmarks
 
 Added `KSCrashBenchmarks` and `KSCrashBenchmarksCold` targets for measuring symbolication, cache lookup, and __cxa_throw installation performance. Results include standard deviation, percentiles (P50/P95/P99), and min/max. Integrated with BrowserStack for on-device runs.
+
+Sampling-profiler benchmarks publish per-sample capture latency through a custom `XCTMetric` (`kscrash.profiler.persample_avg`) sourced from `TimeProfileMetrics`, so the measure block can `Thread.sleep` long enough for the sampler to fire without wall-clock time being dominated by the sleep. On real iOS/tvOS devices the suite asserts that at least one sample was captured per iteration, so a sampler regression fails loud instead of rendering as a tiny wall-clock value.
