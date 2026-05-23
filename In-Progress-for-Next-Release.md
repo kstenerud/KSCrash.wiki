@@ -2,6 +2,8 @@
 
 This document covers everything new since the 2.5.1 release.
 
+**Current state:** `2.6.0-beta.2` (in beta). [Full diff: `2.5.1...2.6.0-beta.2`](https://github.com/kstenerud/KSCrash/compare/2.5.1...2.6.0-beta.2)
+
 ## Compact Unwind and DWARF CFI Stack Unwinding
 
 Previously KSCrash relied exclusively on frame pointer (FP) walking to unwind the stack. This fails when code is compiled with `-fomit-frame-pointer`, which is standard for optimized builds and the default in Swift. The result was truncated stack traces that cut off at any frameless function.
