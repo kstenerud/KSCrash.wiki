@@ -364,7 +364,7 @@ On decode, the monitor looks for a thread with exactly 39 frames, extracts the 3
 
 `KSCrashMonitorAPI` now accepts a `void *context` parameter on every callback. Built-in C monitors pass NULL. External plugins (like MetricKitMonitor) set `context = Unmanaged.passUnretained(self).toOpaque()` to bridge their Swift instance to C callbacks. `KSCrashMonitorPlugin` is a protocol that plugins conform to; apps register plugins via `KSCrashConfiguration.plugins`.
 
-**Key files:** `Sources/Monitors/MetricKit/` — `MetricKitMonitor.swift`, `MetricKitMonitor+Subscriber.swift`, `MetricKitRunIdHandler.swift`; `Sources/KSCrashRecording/KSCrashThreadcrumb.h/.m`
+**Key files:** `Sources/KSCrashMonitors/MetricKit/` — `MetricKitMonitor.swift`, `MetricKitMonitor+Subscriber.swift`, `MetricKitRunIdHandler.swift`; `Sources/KSCrashRecording/KSCrashThreadcrumb.h/.m`
 
 ## Compact Binary Image Reporting
 
@@ -523,7 +523,7 @@ Handles version compatibility (v2.x dictionary format and v3.x+ semver strings),
 
 The C/ObjC and Swift enum surfaces are kept in lockstep. `KSCrashExcType_Profile` is now defined as a public ObjC constant so consumers using the typed `ExceptionType` enum can reference profile reports, matching the existing `CrashErrorType.profile` mirror. `AppMemoryInfo.memoryLevel` and `memoryPressure` are typed as a new `MemoryState` enum mirroring `KSCrashAppMemoryState` (normal/warn/urgent/critical/terminal) instead of `String?`, and `appTransitionState` is typed as `AppTransitionState` to match the sibling field on `ApplicationStats`. All three follow the same `RawRepresentable` plus `unknown(String)` pattern used elsewhere in the module.
 
-**Key files:** `Sources/Report/CrashReport.swift`, `Sources/Report/Models/` (26 model files)
+**Key files:** `Sources/KSCrashReportModel/CrashReport.swift`, `Sources/KSCrashReportModel/Models/` (26 model files)
 
 ## Binary Image Cache and Symbolication Optimizations
 
