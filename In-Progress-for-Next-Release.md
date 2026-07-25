@@ -2,7 +2,7 @@
 
 This document covers everything new since the 2.5.1 release.
 
-**Current state:** `2.6.0-beta.2` (in beta). [Release notes](https://github.com/kstenerud/KSCrash/releases/tag/2.6.0-beta.2) · [full diff: `2.5.1...2.6.0-beta.2`](https://github.com/kstenerud/KSCrash/compare/2.5.1...2.6.0-beta.2)
+**Current state:** `2.6.0-beta.4` (in beta). [Release notes](https://github.com/kstenerud/KSCrash/releases/tag/2.6.0-beta.4) · [full diff: `2.5.1...2.6.0-beta.4`](https://github.com/kstenerud/KSCrash/compare/2.5.1...2.6.0-beta.4)
 
 ## Compact Unwind and DWARF CFI Stack Unwinding
 
@@ -24,6 +24,12 @@ Additional robustness improvements:
 - Frame pointer restoration tracking distinguishes frame-based vs frameless functions
 - Stack direction validation detects corrupted frame chains
 - Iteration limits (10000) on CFI and expression evaluation as defense against malformed data
+
+Correctness fixes landed during the beta:
+- **Link register preserved across fallbacks** — `advanceCursor` emits LR as a frame and then clears `ctx->lr` so a frameless-leaf encoding cannot hand the same value back and duplicate frame [1]. The fallbacks that ran afterwards still set PC from the now-zeroed `ctx->lr`, so a frame whose compact and DWARF lookups both missed continued from address 0, found no image, and degraded to raw frame-pointer walking. The consumed value is now kept in a local.
+- **Compact unwind fails at the index sentinel** — the first-level index ends with a sentinel whose `functionOffset` is the end of the last function, so landing on it means the address is past everything the section describes (a `__stubs` address, say). The search clamped to the last real page instead, and the second-level search then returned an entry belonging to an unrelated function.
+- **Bounded `eh_frame` reads** — `DW_CFA_def_cfa_expression`, `DW_CFA_expression` and `DW_CFA_val_expression` read an expression length as ULEB128 without checking it against what remains of the section, so an implausible length sent the opcode loop off the end. `ksdwarf_findFDE` had the same shape twice, around the CIE pointer and the CIE length field.
+- **Unwind info out-param always written** — `ksbic_getUnwindInfoForAddress` folded "image found" and "room to cache it" into one condition, so once the cache filled it skipped writing `*outInfo` while still returning true. Callers key off the return value alone, so `tryCompactUnwindForPC` read an uninitialized `hasCompactUnwind` off the stack and could pass a garbage section pointer and size to the decoder.
 
 All crash monitors now use `kssc_initWithUnwind()`: Signal, MachException, Deadlock, Watchdog, Memory, and the Backtrace API.
 
@@ -100,6 +106,8 @@ Monitors can also store data that applies to an entire process run rather than a
 Monitors receive `getRunSidecarPath` and `getRunSidecarPathForRunID` callbacks. The former provides a path for the current run (creates directories automatically). The latter looks up a previous run's sidecar by run ID (read-only, no directory creation). Run IDs are validated via `uuid_parse()` before path construction to prevent path traversal.
 
 At report delivery time, run sidecars are stitched first, then per-report sidecars, so per-report data can override per-run data. Orphaned run sidecar directories (those with no matching reports) are cleaned up automatically during `kscrs_initialize`.
+
+That cleanup enumerated report IDs into a fixed 512-entry stack buffer, so once more than 512 reports were present the ones past the cap were never scanned, their run IDs were missing from the active set, and their still-referenced sidecars were deleted as orphans. The buffer is now sized to the actual report count. The default `maxReportCount` is 5, so this only bit apps that raised the limit above 512, but when it did the result was silent loss of sidecar data needed to stitch later reports.
 
 ### Directory Layout
 
@@ -301,7 +309,9 @@ At report delivery time, `KSCrashMonitor_UserInfoStitch` opens the sidecar in re
 
 For NSException crashes, the report now includes a `last_exception_backtrace` section containing the exception's call stack as a proper backtrace with symbolicated frames, binary image references, and compact unwind data. Previously, the exception's stack was only available as raw addresses in the `nsexception` error section. The new backtrace is written in the same format as thread backtraces, so backends can symbolicate it with the same tooling.
 
-**Key files:** `Sources/KSCrashRecording/KSCrashReportC.c`
+An arbitrary Objective-C object throw (`@throw @"..."`) reaches `terminate` through `objc_exception_throw` inside libobjc, a path the `__cxa_throw` interception never sees, so the cached throw-site cursor was never captured for it and could still hold a stale value from an earlier C++ throw on the same thread. That case now recomputes the cursor at terminate time instead of reusing the stale one. The same applies to foreign C++ throws whose `__cxa_throw` was not intercepted.
+
+**Key files:** `Sources/KSCrashRecording/KSCrashReportC.c`, `Sources/KSCrashRecording/Monitors/KSCrashMonitor_CPPException.cpp`
 
 ## `is_fatal` / `is_clean_exit` / `cleanShutdown` Semantics
 
@@ -447,7 +457,9 @@ The remaining monitors detect specific crash types and are fully configurable: M
 
 ### 2.5.1 Compatibility Mask
 
-`KSCrashMonitorType251Compatible` provides a convenience mask for users upgrading from 2.5.1 who want the same set of crash detectors without opting into new monitors (Termination, Watchdog). Infrastructure monitors are still force-enabled on top of this mask.
+`KSCrashMonitorTypeCompatible251` provides a convenience mask for users upgrading from 2.5.1 who want the same set of crash detectors without opting into new monitors (Termination, Watchdog). Infrastructure monitors are still force-enabled on top of this mask.
+
+That force-enabling did not actually work until late in the beta. `setMonitors` computed the effective mask (`monitorTypes | KSCrashMonitorTypeRequired`) and stored it, but the registration loop still tested the raw `monitorTypes`, so the infrastructure monitors were only registered when the caller happened to request them explicitly. The loop now tests the effective mask.
 
 **Key files:** `Sources/KSCrashRecording/include/KSCrashMonitorType.h`, `Sources/KSCrashRecording/KSCrashC.c`
 
@@ -469,6 +481,10 @@ SIGTERM is now treated as a fatal but clean exit. In the signal handler, when `s
 - `shouldWriteReport = false` — no report is written to disk
 
 This means SIGTERM updates the lifecycle sidecar for proper `crashedLastLaunch` accounting (clean shutdown) without producing a crash report or incurring the overhead of suspending threads. On next launch, RunContext sees `cleanShutdown = true` and classifies the previous run as `Clean`.
+
+### Pre-existing `SIG_IGN` Is Honored
+
+The signal monitor no longer replaces a handler that was explicitly set to `SIG_IGN` before KSCrash installed. Previously an app or runtime that deliberately ignores a signal such as `SIGPIPE` would keep running, but KSCrash would intercept the signal and still record a fatal crash report for it. The ignored disposition is now detected and restored before any handler is installed.
 
 **Key files:** `Sources/KSCrashRecording/Monitors/KSCrashMonitor_Signal.c`
 
@@ -543,7 +559,9 @@ A series of performance improvements to address lookup and symbol resolution:
 
 - **Unwind info caching** — `__unwind_info` and `__eh_frame` section pointers cached per image for the new compact unwind/DWARF unwinder.
 
-**Key files:** `Sources/KSCrashRecordingCore/KSBinaryImageCache.c`, `Sources/KSCrashRecordingCore/KSDynamicLinker.c`
+- **System monitor reads the cache, not dyld** — `KSDynamicLinker`/`KSBinaryImageCache` are initialized before monitors are enabled during `kscrash_install()`, so the system monitor now collects binary CPU type/subtype/architecture via `ksbic_getAppHeader()` instead of a direct `_dyld_get_image_header(0)` lookup. If the cached app header is unavailable the fields are left unset rather than falling back to dyld.
+
+**Key files:** `Sources/KSCrashRecordingCore/KSBinaryImageCache.c`, `Sources/KSCrashRecordingCore/KSDynamicLinker.c`, `Sources/KSCrashRecording/Monitors/KSCrashMonitor_System.m`
 
 ## Lock-Free Atomic userInfoJSON
 
@@ -562,7 +580,9 @@ Major refactoring of C++ exception interception:
 - Fallback `__cxa_throw` pointer for concurrent reset scenarios
 - Cold path 2-4x faster (1.2ms to 0.55ms)
 
-**Key files:** `Sources/KSCrashRecordingCore/KSCxaThrowSwapper.c`
+The C++ monitor now discriminates on NSException *and its subclasses* rather than NSException alone. Those are left to flow through `objc_terminate()` / `NSSetUncaughtExceptionHandler` so the NSException monitor reports them; arbitrary Objective-C object throws are not handled by `NSSetUncaughtExceptionHandler`, so the C++ monitor still reports those itself.
+
+**Key files:** `Sources/KSCrashRecordingCore/KSCxaThrowSwapper.c`, `Sources/KSCrashRecording/Monitors/KSCrashMonitor_CPPException.cpp`
 
 ## PAC Handling
 
@@ -603,6 +623,18 @@ Fixed `os_version` reporting the host macOS build number instead of the simulato
 
 Added `.visionOS(.v1)` to the platform list in Package.swift.
 
+## Nonatomic-Property Race Diagnosis
+
+Apple's Objective-C runtime in Xcode 26 has synthesized nonatomic setters briefly store the sentinel `0x400000000000bad0` (`0xbad0` on 32-bit watchOS) while swapping the ivar, so a thread reading the property without synchronization can fault on it. A bad-access crash at that address is a strong signal of a thread-safety bug on a nonatomic property, so KSCrashDoctor now recognizes the sentinel and says so specifically instead of reporting a generic garbage pointer.
+
+**Key files:** `Sources/KSCrashFilters/KSCrashDoctor.m`
+
+## Queue Name Buffer Guard
+
+`ksthread_getQueueName` narrowed its length with `MIN(length, bufLength - 1)` and then cast to `size_t`, so a `bufLength` of 0 underflowed to `SIZE_MAX`: the copy ran unbounded past the caller's buffer and the terminator was written at `buffer[-1]`. Not reachable from the in-tree caller, which passes `sizeof(buffer)`, but the function is public in `KSThread.h` with no documented minimum. Non-positive lengths are now rejected up front.
+
+**Key files:** `Sources/KSCrashRecordingCore/KSThread.c`
+
 ## CI and Infrastructure
 
 - Sanitizer CI (ASan, TSan, UBSan) integrated into PR checks
@@ -613,7 +645,7 @@ Added `.visionOS(.v1)` to the platform list in Package.swift.
 - Updated CI runners from macos-13 to macos-14
 - Security improvements for OpenSSF Scorecard
 - Dependency review for license compliance
-- Public-API breaking-change gate via `swift-api-digester`: PR CI diffs each public Swift module's API against the base branch and fails the run on a hard break (removed declaration, narrowed signature, etc.), so source-breaking changes can't land into a minor release without being explicit
+- Public-API breaking-change gate via `swift-api-digester`: PR CI diffs each public Swift module's API against the base branch and fails the run on a hard break (removed declaration, narrowed signature, etc.), so source-breaking changes can't land into a minor release without being explicit. The gate runs only against stable bases (`master` and `release/*`), since the integration branch is where deliberate breaking work lands
 
 ## Performance Benchmarks
 
