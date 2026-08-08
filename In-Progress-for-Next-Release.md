@@ -2,7 +2,7 @@
 
 This document covers everything new since the 2.5.1 release.
 
-**Current state:** `2.6.0-beta.4` (in beta). [Release notes](https://github.com/kstenerud/KSCrash/releases/tag/2.6.0-beta.4) · [full diff: `2.5.1...2.6.0-beta.4`](https://github.com/kstenerud/KSCrash/compare/2.5.1...2.6.0-beta.4)
+**Current state:** `2.6.0` (released). [Release notes](https://github.com/kstenerud/KSCrash/releases/tag/2.6.0) · [full diff: `2.5.1...2.6.0`](https://github.com/kstenerud/KSCrash/compare/2.5.1...2.6.0)
 
 ## Compact Unwind and DWARF CFI Stack Unwinding
 
@@ -484,7 +484,7 @@ This means SIGTERM updates the lifecycle sidecar for proper `crashedLastLaunch` 
 
 ### Pre-existing `SIG_IGN` Is Honored
 
-The signal monitor no longer replaces a handler that was explicitly set to `SIG_IGN` before KSCrash installed. Previously an app or runtime that deliberately ignores a signal such as `SIGPIPE` would keep running, but KSCrash would intercept the signal and still record a fatal crash report for it. The ignored disposition is now detected and restored before any handler is installed.
+The signal monitor no longer replaces a handler that was explicitly set to `SIG_IGN` before KSCrash installed. Previously an app or runtime that deliberately ignores a signal such as `SIGPIPE` would keep running, but KSCrash would intercept the signal and still record a fatal crash report for it. The ignored disposition is now detected up front and left untouched: KSCrash skips installing its handler for that signal.
 
 **Key files:** `Sources/KSCrashRecording/Monitors/KSCrashMonitor_Signal.c`
 
@@ -609,11 +609,29 @@ Converted symbol fixing logic from 315 lines of C to 185 lines of Objective-C us
 
 Added `WithTruncation` variants of backtrace capture that set a bool output indicating if the stack was deeper than the buffer. New `KSCrash+Backtrace` Objective-C category exposes backtrace capture and symbolication as instance methods on `KSCrash.shared`. The profiler uses this to discard truncated samples.
 
-**Key files:** `Sources/KSCrashRecordingCore/KSBacktrace.c`, `Sources/KSCrashRecording/KSCrash+Backtrace.h/.m`
+**Key files:** `Sources/KSCrashRecordingCore/KSBacktrace.c`, `Sources/KSCrashRecording/include/KSCrash+Backtrace.h`, `Sources/KSCrashRecording/KSCrash+Backtrace.m`
+
+## Stack Overflow Detection on the Cursor
+
+`crash.threads[].stack.overflow` is consumed as "the stack overflowed", but it was written from the stack cursor's give-up flag, which only says the walk hit its configured depth limit. That limit varied by path: 512 for the crashed thread of a signal or Mach crash, 150 everywhere else, so the same stack answered differently depending on which code path produced the cursor. The verdict now lives on the cursor itself, set when the walk crosses the 150-frame threshold regardless of the configured limit, so every path agrees and the stack-overflow diagnosis can actually fire for crashed threads. The unused per-context precomputation (`KSMachineContext.isStackOverflow` and `ksmc_getContextForThreadCheckingStackOverflow`) is removed.
+
+**Key files:** `Sources/KSCrashRecordingCore/KSStackCursor_Backtrace.c`, `Sources/KSCrashRecordingCore/Unwind/KSStackCursor_Unwind.c`, `Sources/KSCrashRecording/KSCrashReportC.c`
+
+## Swift Async Stack Traces
+
+Opt-in `enableSwiftAsyncStackTraces` switches current-thread capture paths (C++ throw-site and handler cursors, user-reported fallbacks, current-thread `captureBacktrace` calls) to `backtrace_async()`, which stitches Swift async continuation frames into the backtrace. When `backtrace_async()` is unavailable at build or run time, capture falls back to `backtrace()`.
+
+**Key files:** `Sources/KSCrashRecordingCore/KSStackCursor_SelfThread.c`, `Sources/KSCrashRecording/include/KSCrashConfiguration.h`
 
 ## ARM64 Spurious Frame Fix
 
 Fixed spurious frames after thread entry points (`thread_start`, `_pthread_start`) where compact unwind or DWARF returned stale data with invalid frame pointers. The fix tracks whether the frame pointer was actually restored from unwind info (`framePointerRestored` flag) — only treating FP==0 as end-of-stack when FP was genuinely restored, not when it was passed through unchanged by a frameless function.
+
+## ARM64 Async Continuation Symbolication Fix
+
+`backtrace_async()` reports Swift async continuation addresses biased by +1, so the conventional step back to the call instruction lands inside the continuation funclet. The arm64 detag macro masked the low bits off before subtracting 1, applying the step back twice, so every async caller frame symbolicated to the symbol preceding its funclet with a large bogus offset. The redundant mask is removed (tag and PAC bits are already stripped by `kscpu_normaliseInstructionPointer`), and the logic is folded into `kssymbolicator_callInstructionAddress()` so production and tests exercise the same path.
+
+**Key files:** `Sources/KSCrashRecordingCore/KSSymbolicator.c`
 
 ## Simulator `os_version` Fix
 
