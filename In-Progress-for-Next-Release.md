@@ -596,15 +596,6 @@ Converted symbol fixing logic from 315 lines of C to 185 lines of Objective-C us
 
 **Key files:** `Sources/KSCrashRecording/KSCrashReportFixer.m`
 
-## OOM Handling and Memory Monitor Safety
-
-- Replaced `os_unfair_lock` with `KSSpinLock` for crash handler contexts
-- Bounded locking via `_ks_memory_update_with_bounded()` to avoid spinning forever if lock holder was suspended
-- Proactive OOM detection: writes breadcrumb when memory reaches urgent level (rate-limited to every 5 seconds), survives process termination and gets promoted to crash report on next launch
-- Memory pressure dispatch source moved to heartbeat queue (not main queue)
-
-**Key files:** `Sources/KSCrashRecording/Monitors/KSCrashMonitor_Memory.m`
-
 ## Backtrace Truncation Detection
 
 Added `WithTruncation` variants of backtrace capture that set a bool output indicating if the stack was deeper than the buffer. New `KSCrash+Backtrace` Objective-C category exposes backtrace capture and symbolication as instance methods on `KSCrash.shared`. The profiler uses this to discard truncated samples.
